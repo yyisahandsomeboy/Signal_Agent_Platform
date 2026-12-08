@@ -34,12 +34,17 @@ class PlatformService:
         self.protocols = protocols or ProtocolRegistry()
         self.sources = sources or SourceRegistry()
         from .worker import PlatformWorker
+        import threading
         self.worker = PlatformWorker(self.store, self.protocols)
-        self._bootstrap_known_local_captures()
+        threading.Thread(target=self._bootstrap_known_local_captures, daemon=True, name="capture-bootstrap").start()
 
     def _bootstrap_known_local_captures(self) -> None:
-        """Auto-discover any standard local captures present under data/ or upstream/data/ without hardcoding protocols."""
+        """Auto-discover local captures asynchronously without blocking port bind or re-hashing registered files."""
+        known_by_path = {
+            (c["path"], int(c["size"])) for c in self.store.list_captures(limit=500)
+        }
         candidates = [
+            (DATA_DIR / "captures", "*/*.csv", None, "csv-iq"),
             (DATA_DIR / "captures", "*.csv", None, "csv-iq"),
             (UPSTREAM_DIR / "data" / "raw", "*/*.bin", 250_000_000.0, "ci16le"),
             (DATA_DIR / "archives", "*/*.mat", None, "mat-grid"),
@@ -50,14 +55,16 @@ class PlatformService:
             for path in sorted(base.glob(pattern))[:8]:
                 if not path.is_file():
                     continue
+                resolved = path.resolve()
+                if (str(resolved), resolved.stat().st_size) in known_by_path:
+                    continue
                 fs = default_fs
-                # Infer 480 MS/s only if explicit companion note/size matches or leave None for operator/meta
-                if path.suffix.lower() == ".csv" and path.stat().st_size == 311_026_556:
+                if path.suffix.lower() == ".csv" and resolved.stat().st_size == 311_026_556:
                     fs = 480_000_000.0
                 try:
                     self.sources.offline.register_file(
                         self.store,
-                        path=str(path),
+                        path=str(resolved),
                         label=path.stem,
                         sample_rate_hz=fs,
                         fmt=default_fmt,

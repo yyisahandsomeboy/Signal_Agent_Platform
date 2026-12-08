@@ -1,0 +1,28 @@
+- insert:
+    - id: mcp-signal-platform
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: signal
+        transport: stdio
+        command: "__PYTHON__"
+        args: ["-B", "__MCP_SERVER__", "--api", "__API__", "--audit-log", "__AUDIT__"]
+- id: tool-bash
+  disabled: true
+- id: tool-pwsh
+  disabled: true
+- id: tool-jobs
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: tool-fs-search
+  disabled: true
+- id: tool-web
+  disabled: true
+- id: tool-subagent
+  disabled: true
+- id: tool-subagent-fork
+  disabled: true
+- id: tool-subagent-control
+  disabled: true
+- id: tool-workflow
+  disabled: true

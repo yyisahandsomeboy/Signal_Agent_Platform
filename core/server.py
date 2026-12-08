@@ -1,0 +1,365 @@
+"""Protocol-agnostic loopback HTTP REST server for Signal_Agent_Platform.
+
+Exposes:
+  - /api/v2/protocols, /api/v2/sources, /api/v2/captures, /api/v2/runs, /api/v2/sandbox/python
+  - Backward-compatible /api/iq/* aliases bound to ProtocolRegistry.default_protocol_id()
+Contains ZERO protocol-specific identifiers.
+"""
+
+import argparse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+from pathlib import Path
+from typing import Any, Dict, Optional
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from .contracts import read_artifacts, read_events, read_json_optional
+from .paths import DATA_DIR, PLATFORM_ROOT, RUNS_DIR, UPSTREAM_DIR
+from .registry import ProtocolNotFound, ProtocolRegistry
+from .sandbox import run_sandbox_python
+from .storage import IdempotencyConflict, PlatformStore
+from sources.registry import SourceRegistry
+
+
+class PlatformService:
+    def __init__(
+        self,
+        store: Optional[PlatformStore] = None,
+        protocols: Optional[ProtocolRegistry] = None,
+        sources: Optional[SourceRegistry] = None,
+    ):
+        self.store = store or PlatformStore()
+        self.protocols = protocols or ProtocolRegistry()
+        self.sources = sources or SourceRegistry()
+        from .worker import PlatformWorker
+        self.worker = PlatformWorker(self.store, self.protocols)
+        self._bootstrap_known_local_captures()
+
+    def _bootstrap_known_local_captures(self) -> None:
+        """Auto-discover any standard local captures present under data/ or upstream/data/ without hardcoding protocols."""
+        candidates = [
+            (DATA_DIR / "captures", "*.csv", None, "csv-iq"),
+            (UPSTREAM_DIR / "data" / "raw", "*/*.bin", 250_000_000.0, "ci16le"),
+            (DATA_DIR / "archives", "*/*.mat", None, "mat-grid"),
+        ]
+        for base, pattern, default_fs, default_fmt in candidates:
+            if not base.exists():
+                continue
+            for path in sorted(base.glob(pattern))[:8]:
+                if not path.is_file():
+                    continue
+                fs = default_fs
+                # Infer 480 MS/s only if explicit companion note/size matches or leave None for operator/meta
+                if path.suffix.lower() == ".csv" and path.stat().st_size == 311_026_556:
+                    fs = 480_000_000.0
+                try:
+                    self.sources.offline.register_file(
+                        self.store,
+                        path=str(path),
+                        label=path.stem,
+                        sample_rate_hz=fs,
+                        fmt=default_fmt,
+                    )
+                except Exception:
+                    pass
+
+    def _safe_artifact_path(self, run_id: str, rel_path: str) -> Path:
+        if not rel_path or rel_path.startswith("/") or "\\" in rel_path:
+            raise ValueError("Invalid artifact path")
+        parts = rel_path.split("/")
+        if any(p in ("", ".", "..") for p in parts):
+            raise ValueError("Invalid artifact path segment")
+        # Block access to private judge or state internals
+        if any(p in ("judge", "state", "private-policy.json") for p in parts):
+            raise PermissionError("Artifact path is restricted")
+        run_dir = (RUNS_DIR / run_id).resolve()
+        target = (run_dir / rel_path).resolve()
+        if not str(target).startswith(str(run_dir)) or not target.is_file():
+            raise FileNotFoundError(f"Artifact not found: {rel_path}")
+        return target
+
+    def run_detail(self, run_id: str) -> Dict[str, Any]:
+        run = self.store.get_run(run_id)
+        if not run:
+            raise KeyError(f"Unknown run_id: {run_id}")
+        cap = self.store.get_capture(run["capture_id"])
+        run_dir = RUNS_DIR / run_id
+        summary = read_json_optional(run_dir / "summary.json", run.get("summary") or {})
+        disk_events = read_events(run_dir, limit=200)
+        db_events = self.store.get_run_events(run_id, limit=100)
+        artifacts = read_artifacts(run_dir)
+        return {
+            "run": run,
+            "capture": cap,
+            "summary": summary,
+            "events": disk_events if disk_events else db_events,
+            "artifacts": artifacts,
+        }
+
+
+def make_handler(svc: PlatformService):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def _send_json(self, obj: Any, status: int = 200) -> None:
+            raw = json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_json(self) -> Dict[str, Any]:
+            n = int(self.headers.get("Content-Length") or 0)
+            if n <= 0:
+                return {}
+            if n > 2_000_000:
+                raise ValueError("Payload too large")
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+
+        def do_GET(self) -> None:
+            parsed = urlsplit(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            qs = parse_qs(parsed.query)
+            q1 = lambda k, d=None: (qs.get(k) or [d])[0]
+
+            try:
+                if path in ("/api/health", "/api/v2/health"):
+                    self._send_json({
+                        "status": "ok",
+                        "service": "signal-agent-platform",
+                        "protocols": svc.protocols.ids(),
+                        "sources": [s["source_id"] for s in svc.sources.list_sources()],
+                    })
+                    return
+
+                # --- Protocols ---
+                if path == "/api/v2/protocols":
+                    self._send_json({
+                        "default_protocol": svc.protocols.default_protocol_id(),
+                        "protocols": svc.protocols.list_protocols(),
+                    })
+                    return
+                if path.startswith("/api/v2/protocols/") and path.endswith("/skill"):
+                    pid = unquote(path.split("/")[4])
+                    spec = svc.protocols.get(pid)
+                    text = Path(spec.skill_path).read_text(encoding="utf-8") if spec.skill_path else ""
+                    self._send_json({"protocol": pid, "skill": text})
+                    return
+
+                # --- Sources ---
+                if path == "/api/v2/sources":
+                    self._send_json({"sources": svc.sources.list_sources()})
+                    return
+                if path.startswith("/api/v2/sources/"):
+                    parts = path.split("/")
+                    sid = unquote(parts[4])
+                    src = svc.sources.get(sid)
+                    if len(parts) == 5 or parts[5] == "status":
+                        self._send_json(src.get_status())
+                        return
+                    if parts[5] == "telemetry":
+                        self._send_json(src.get_telemetry())
+                        return
+
+                # --- Captures (v2 + legacy /api/iq/captures alias) ---
+                if path in ("/api/v2/captures", "/api/iq/captures"):
+                    self._send_json({"captures": svc.store.list_captures()})
+                    return
+
+                # --- Runs (v2 + legacy /api/iq/runs alias) ---
+                if path in ("/api/v2/runs", "/api/iq/runs"):
+                    proto = q1("protocol")
+                    self._send_json({"runs": svc.store.list_runs(protocol=proto)})
+                    return
+
+                if path.startswith("/api/v2/runs/") or path.startswith("/api/iq/runs/"):
+                    parts = path.split("/")
+                    # /api/v2/runs/<id>[/sub]
+                    rid = unquote(parts[4])
+                    sub = parts[5] if len(parts) > 5 else None
+                    if sub is None:
+                        self._send_json(svc.run_detail(rid))
+                        return
+                    if sub == "report":
+                        self._send_json(svc.run_detail(rid))
+                        return
+                    if sub == "artifacts":
+                        detail = svc.run_detail(rid)
+                        self._send_json({"run_id": rid, "artifacts": detail["artifacts"]})
+                        return
+                    if sub == "artifact":
+                        rel = q1("path") or ""
+                        target = svc._safe_artifact_path(rid, rel)
+                        data = target.read_bytes()
+                        ctype, _ = mimetypes.guess_type(str(target))
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", ctype or "application/octet-stream")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+
+                self._send_json({"error": f"Not found: {path}"}, status=404)
+            except (KeyError, ProtocolNotFound, FileNotFoundError) as exc:
+                self._send_json({"error": str(exc)}, status=404)
+            except PermissionError as exc:
+                self._send_json({"error": str(exc)}, status=403)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
+
+        def do_POST(self) -> None:
+            parsed = urlsplit(self.path)
+            path = parsed.path.rstrip("/")
+            try:
+                body = self._read_json()
+
+                # --- Register offline capture ---
+                if path in ("/api/v2/captures", "/api/iq/captures"):
+                    cap = svc.sources.offline.register_file(
+                        svc.store,
+                        path=str(body.get("path") or ""),
+                        label=body.get("label"),
+                        sample_rate_hz=body.get("sample_rate_hz"),
+                        fmt=body.get("format"),
+                        input_level=body.get("input_level"),
+                        protocol_hint=body.get("protocol_hint"),
+                        rf_meta=body.get("rf_meta"),
+                    )
+                    self._send_json({"capture": cap}, status=201)
+                    return
+
+                # --- Live source configure & freeze snapshot ---
+                if path.startswith("/api/v2/sources/"):
+                    parts = path.split("/")
+                    sid = unquote(parts[4])
+                    action = parts[5] if len(parts) > 5 else ""
+                    src = svc.sources.get(sid)
+                    if action == "configure":
+                        self._send_json({"status": src.configure(body)})
+                        return
+                    if action == "snapshot":
+                        cap = src.freeze_snapshot(
+                            svc.store,
+                            duration_ms=float(body.get("duration_ms") or 2.0),
+                            trigger_reason=str(body.get("trigger_reason") or "operator_manual"),
+                            label=body.get("label"),
+                            protocol_hint=body.get("protocol_hint"),
+                        )
+                        self._send_json({"capture": cap}, status=201)
+                        return
+
+                # --- Start analysis run ---
+                if path in ("/api/v2/runs", "/api/iq/runs"):
+                    cid = str(body.get("capture_id") or "")
+                    cap = svc.store.get_capture(cid)
+                    if not cap:
+                        raise KeyError(f"Unknown capture_id: {cid}")
+                    protocol = str(body.get("protocol") or cap.get("protocol_hint") or svc.protocols.default_protocol_id() or "")
+                    svc.protocols.get(protocol)  # validate existence
+                    options = dict(body.get("options") or {})
+                    for k in ("sample_rate_hz", "format", "budget_seconds", "enable_research", "skip_research", "skip_judge", "limit", "workers"):
+                        if k in body and body[k] is not None:
+                            options[k] = body[k]
+                    run = svc.store.create_run(
+                        capture_id=cid,
+                        protocol=protocol,
+                        mode=str(body.get("mode") or "standard"),
+                        options=options,
+                        request_key=body.get("request_key"),
+                    )
+                    if run["state"] == "queued":
+                        if body.get("sync"):
+                            run = svc.worker.execute_run(run["id"])
+                        else:
+                            svc.worker.enqueue(run["id"])
+                    self._send_json({"run": run}, status=200 if body.get("sync") else 202)
+                    return
+
+                # --- Run lifecycle: cancel / resume ---
+                if path.startswith("/api/v2/runs/") or path.startswith("/api/iq/runs/"):
+                    parts = path.split("/")
+                    rid = unquote(parts[4])
+                    op = parts[5] if len(parts) > 5 else ""
+                    run = svc.store.get_run(rid)
+                    if not run:
+                        raise KeyError(f"Unknown run_id: {rid}")
+                    if op == "cancel":
+                        updated = svc.store.transition(rid, state="cancelled", stage="cancelled", message="已请求取消")
+                        self._send_json({"run": updated})
+                        return
+                    if op == "resume":
+                        opts = dict(run["options"] or {})
+                        for k in ("sample_rate_hz", "format", "budget_seconds"):
+                            if k in body and body[k] is not None:
+                                opts[k] = body[k]
+                        updated = svc.store.transition(rid, state="queued", stage="queued", message="已补充参数并重新入队", error=None, options=opts)
+                        if body.get("sync"):
+                            updated = svc.worker.execute_run(rid)
+                        else:
+                            svc.worker.enqueue(rid)
+                        self._send_json({"run": updated})
+                        return
+
+                # --- Isolated Python sandbox execution (for interactive DSH exploration) ---
+                if path == "/api/v2/sandbox/python":
+                    data_dir = None
+                    if body.get("run_id"):
+                        candidate = (RUNS_DIR / str(body["run_id"])).resolve()
+                        if candidate.is_dir():
+                            data_dir = candidate
+                    elif body.get("capture_id"):
+                        cap = svc.store.get_capture(str(body["capture_id"]))
+                        if cap:
+                            data_dir = Path(cap["path"]).resolve().parent
+                    res = run_sandbox_python(
+                        str(body.get("code") or ""),
+                        data_dir=data_dir,
+                        timeout_seconds=min(30, max(3, int(body.get("timeout_seconds") or 15))),
+                    )
+                    self._send_json(res)
+                    return
+
+                self._send_json({"error": f"Not found: {path}"}, status=404)
+            except IdempotencyConflict as exc:
+                self._send_json({"error": str(exc)}, status=409)
+            except (KeyError, ProtocolNotFound, FileNotFoundError) as exc:
+                self._send_json({"error": str(exc)}, status=404)
+            except PermissionError as exc:
+                self._send_json({"error": str(exc)}, status=403)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=500)
+
+    return Handler
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Signal_Agent_Platform Loopback REST Server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=18765)
+    args = parser.parse_args()
+
+    svc = PlatformService()
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(svc))
+    print(f"Signal_Agent_Platform listening on http://{args.host}:{args.port} (root={PLATFORM_ROOT})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,22 @@
+# 复制为 protocols/<protocol_id>/protocol.yaml 后取消注释并按需修改
+id: uav_private_example
+name: 无人机私有协议示例 (模板)
+version: "0.1"
+description: 面向无人机遥控/图传物理层私有协议的标准积木包模板（支持 Python / MATLAB / C++ / GNU Radio）。
+default_mode: standard
+supported_input_levels:
+  - raw_iq
+supported_formats:
+  - cf32le
+  - ci16le
+capabilities:
+  - burst_detection
+  - hopping_analysis
+skill: SKILL.md
+commands:
+  receive: ["{python}", "{pack_dir}/receive_example.py"]
+  # research: ["{python}", "{pack_dir}/research_runner.py"]
+  # judge: ["{python}", "{pack_dir}/judge_runner.py"]
+metadata:
+  is_default: false
+  owner: lab-uav-team

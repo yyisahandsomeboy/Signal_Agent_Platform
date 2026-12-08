@@ -1,0 +1,54 @@
+# =====================================================================
+# Signal_Agent_Platform strict .gitignore
+# Protects repo from large IQ captures, private judge truth, credentials,
+# compiled native binaries, virtual environments, and runtime databases.
+# =====================================================================
+
+# Python & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Heavy signal datasets & symlinked read-only baseline resources
+data/
+upstream/
+vendor/
+*.bin
+*.mat
+*.csv
+*.ci16
+*.cf32
+*.f64le
+*.sigmf-data
+*.h5
+*.hdf5
+*.npz
+*.zip
+*.tar.gz
+*.tgz
+
+# Runtime state, databases, job outputs, logs, and private judge truth
+runtime/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.log
+*.lock
+dsh/.runtime/
+
+# Compiled native binaries (rebuilt via build scripts or linked from baseline)
+protocols/starlink_ku/receiver_v1/ldpc_worker
+protocols/starlink_ku/research_v1/ldpc_decoder
+protocols/starlink_ku/receiver_v1/.venv/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.tmp

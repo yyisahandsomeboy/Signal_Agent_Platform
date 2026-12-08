@@ -8,15 +8,15 @@
 __pycache__/
 *.py[cod]
 *$py.class
-.venv/
+.venv
 venv/
 *.egg-info/
 .pytest_cache/
 
 # Heavy signal datasets & symlinked read-only baseline resources
-data/
-upstream/
-vendor/
+data
+upstream
+vendor
 *.bin
 *.mat
 *.csv
@@ -43,7 +43,7 @@ dsh/.runtime/
 # Compiled native binaries (rebuilt via build scripts or linked from baseline)
 protocols/starlink_ku/receiver_v1/ldpc_worker
 protocols/starlink_ku/research_v1/ldpc_decoder
-protocols/starlink_ku/receiver_v1/.venv/
+protocols/starlink_ku/receiver_v1/.venv
 
 # OS & editor junk
 .DS_Store

@@ -141,10 +141,12 @@ class AdaptiveRetryG10Tests(unittest.TestCase):
                 rng = np.random.default_rng(92)
                 u = rng.integers(0, 2, size=spec.k, dtype=np.uint8)
                 cw = ar.encode_systematic_bits(spec, u)
-                # Map to noiseless constellation symbols
+                # Map to noiseless constellation symbols (using exact spec.q symbols, padding partial last symbol)
                 width = spec.width
-                n_sym = spec.n // width
-                sym_idx = cw[: n_sym * width].reshape(n_sym, width) @ (1 << np.arange(width))
+                n_sym = spec.q
+                padded = np.zeros(n_sym * width, dtype=np.uint8)
+                padded[: spec.n] = cw
+                sym_idx = padded.reshape(n_sym, width) @ (1 << np.arange(width))
                 soft = spec.points[sym_idx]
                 ok_ver = ar.verify_rescued_codeword(spec, cw, soft, effective_h_rows=h_rows)
                 self.assertTrue(ok_ver["accepted"], msg=ok_ver)

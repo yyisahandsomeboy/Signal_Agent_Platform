@@ -65,23 +65,30 @@ def _extract_equalized_and_eval(
     frame_sig = frame_sig * np.exp(-2j * np.pi * total_cfo * (k_idx / NOMINAL_FS_HZ))
 
     # Extract 301 symbols (col 0 = SSS at sym index 1, cols 1..300 = data at sym indices 2..301)
-    # Fixed CP extraction offset (early=10 samples inside 32-sample CP, identical across all 4 variants)
-    cp_offset = CP_LEN - 10
+    # Use exact useful-symbol boundary after 32-sample CP (matches slrx.removeCP / slrx.estimateChannel)
+    cp_offset = CP_LEN
     grid = np.zeros((NFFT, 301), dtype=np.complex128)
     for col in range(301):
         sym_base = (col + 1) * SYM_LEN + cp_offset
         sym = frame_sig[sym_base : sym_base + NFFT]
         grid[:, col] = np.fft.fft(sym, NFFT) / np.sqrt(NFFT)
 
-    # Initial channel estimate from SSS (column 0), smoothed along frequency with fixed 11-bin window
+    # Initial channel estimate from SSS (column 0): remove residual timing phase ramp BEFORE 11-bin smoothing!
     h_raw = np.zeros(NFFT, dtype=np.complex128)
     valid_sss = np.abs(sss_freq) > 0.5
     h_raw[valid_sss] = grid[valid_sss, 0] / sss_freq[valid_sss]
-    # Shift to signed frequency order for contiguous smoothing across DC gutter
-    h_shift = np.fft.fftshift(h_raw)
+    # Estimate small timing ramp tau (samples) on active SSS bins
+    ang_active = 2.0 * np.pi * FREQ_BINS[valid_sss] / NFFT
+    tau_grid = np.linspace(-4.0, 4.0, 161)
+    prof = np.abs(h_raw[valid_sss] @ np.exp(1j * np.outer(ang_active, tau_grid)))
+    best_tau = float(tau_grid[int(np.argmax(prof))])
+    ramp = np.exp(1j * 2.0 * np.pi * FREQ_BINS * best_tau / NFFT)
+    h_deramped = h_raw * ramp
+    # Smooth deramped response in contiguous signed-frequency order, then restore ramp
+    h_shift = np.fft.fftshift(h_deramped)
     kernel = np.ones(11, dtype=np.float64) / 11.0
     h_sm = np.convolve(h_shift.real, kernel, mode="same") + 1j * np.convolve(h_shift.imag, kernel, mode="same")
-    h_est = np.fft.ifftshift(h_sm)
+    h_est = np.fft.ifftshift(h_sm) * np.conj(ramp)
     h_safe = np.where(np.abs(h_est) > 1e-6, h_est, 1.0 + 0j)
     eq_grid = grid / h_safe[:, None]
 
@@ -110,16 +117,13 @@ def _extract_equalized_and_eval(
     p_slope, p_intercept = np.polyfit(cols[inliers], phase_col_fit[inliers], 1)
     d_slope, d_intercept = np.polyfit(cols[inliers], delay_col_fit[inliers], 1)
 
-    # Calibrate single static complex gain on FIT rows ONLY (NO per-column dynamic phase tracking,
-    # so residual CFO/SFO drift directly impacts EVAL held-out pilot EVM!)
+    # Calibrate single static complex phase/delay at col=0 + scalar RMS amplitude from FIT rows ONLY
+    # (NO per-column phase tracking so residual CFO/SFO drift directly reflects in held-out EVAL pilot EVM!)
     static_phase = np.exp(-1j * (p_intercept + FREQ_BINS[:, None] * (-2.0 * np.pi * d_intercept / NFFT)))
     cal_grid = eq_grid[:, 1:301] * static_phase
-    # Scalar amplitude normalization from FIT pilots only
     fit_obs = cal_grid[FIT_ROWS_0B, :]
-    fit_ref = pilots[FIT_ROWS_0B, 1:301]
-    scalar_gain = complex(np.vdot(fit_ref, fit_obs) / max(float(np.vdot(fit_ref, fit_ref).real), 1e-12))
-    if abs(scalar_gain) > 1e-6:
-        cal_grid = cal_grid / scalar_gain
+    rms_gain = float(np.sqrt(max(float(np.mean(np.abs(fit_obs) ** 2)), 1e-12)))
+    cal_grid = cal_grid / rms_gain
 
     # Evaluate STRICTLY on the 8 held-out EVAL even rows (490,492,494,496,530,532,534,536)
     eval_obs = cal_grid[EVAL_ROWS_0B, :]

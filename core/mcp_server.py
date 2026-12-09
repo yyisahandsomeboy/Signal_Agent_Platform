@@ -2,6 +2,8 @@
 
 Exposes:
   - Protocol discovery & domain skills: list_protocols, get_protocol_skill
+  - Dynamic protocol interactive tools: <protocol_id>__<tool_name> (via protocol.yaml interactive_tools)
+  - Dual-mode hard gating: default explore mode vs SIGNAL_BLIND_MODE=1 blind mode
   - Signal sources & live snapshots: list_sources, source_status, source_telemetry, capture_snapshot
   - Captures & runs: list_captures, register_capture, start_run, list_runs, get_run, resume_run, cancel_run
   - Artifacts & exploration sandbox: list_artifacts, read_artifact, run_sandbox_python
@@ -15,7 +17,7 @@ import math
 import os
 import re
 import sys
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -81,13 +83,12 @@ def build_tools(allow_sandbox: bool = True) -> List[Dict[str, Any]]:
             "budget_seconds": {"type": "integer", "minimum": 1},
         }, ["run_id"]),
         _tool("cancel_run", "取消正在排队或运行的作业并保留已提交工件。", {"run_id": ID_SCHEMA}, ["run_id"]),
-        _tool("list_artifacts", "列出指定作业产出的公开报告、图表数据与二进制导出清单。", {"run_id": ID_SCHEMA}, ["run_id"]),
-        _tool("read_artifact", "读取指定作业下的 JSON/文本产物内容（自动限长，防上下文膨胀）。", {
+        _tool("list_artifacts", "列出指定作业产出的公开报告、图谱与二进制产物。", {"run_id": ID_SCHEMA}, ["run_id"]),
+        _tool("read_artifact", "按相对路径读取指定作业的文本/JSON/SVG 产物内容（截断保护）。", {
             "run_id": ID_SCHEMA,
-            "path": {"type": "string", "minLength": 1, "maxLength": 300},
+            "path": {"type": "string", "minLength": 1, "maxLength": 240},
         }, ["run_id", "path"]),
-        # Backward-compatible aliases matching existing DSH conventions
-        _tool("iq_captures", "[兼容别名] 列出已登记采集及采样元数据。", {}),
+        _tool("iq_captures", "[兼容别名] 列出已登记的离线与实时信号采集。", {}),
         _tool("iq_runs", "[兼容别名] 列出分析运行与状态。", {}),
         _tool("iq_start", "[兼容别名] 使用默认协议或指定 protocol 启动采集分析。", {
             "capture_id": ID_SCHEMA,
@@ -104,7 +105,8 @@ def build_tools(allow_sandbox: bool = True) -> List[Dict[str, Any]]:
     if allow_sandbox:
         tools.append(_tool(
             "run_sandbox_python",
-            "在断网、无凭据、只读挂载的 bwrap 沙箱中执行短 Python 分析脚本（可用 NumPy）。可传 run_id 或 capture_id 将其目录只读挂载到 /data。",
+            "在断网、无凭据、只读挂载的 bwrap 沙箱中执行短 Python 分析脚本（内置 NumPy 与 `import signal_kit as sk`）。"
+            "可传 capture_id / run_id 挂载 /data，写入 `/work/exports/` 的白名单产物自动归档进 artifacts.json。",
             {
                 "code": {"type": "string", "minLength": 1, "maxLength": 32000},
                 "run_id": ID_SCHEMA,
@@ -138,7 +140,7 @@ def _local_origin(value: str) -> str:
 
 def _safe_values(value: Any, depth: int = 0) -> Any:
     if isinstance(value, str):
-        return value[:1200]
+        return value[:1600]
     if isinstance(value, float) and not math.isfinite(value):
         return None
     if isinstance(value, (int, float, bool)) or value is None:
@@ -146,7 +148,7 @@ def _safe_values(value: Any, depth: int = 0) -> Any:
     if depth >= 6:
         return None
     if isinstance(value, list):
-        return [_safe_values(x, depth + 1) for x in value[:40]]
+        return [_safe_values(x, depth + 1) for x in value[:64]]
     if isinstance(value, dict):
         return {
             k: _safe_values(v, depth + 1)
@@ -157,19 +159,30 @@ def _safe_values(value: Any, depth: int = 0) -> Any:
 
 
 class PlatformMcpBridge:
-    def __init__(self, origin: str, audit_log: str = "", allow_sandbox: bool = True):
+    def __init__(
+        self,
+        origin: str,
+        audit_log: str = "",
+        allow_sandbox: bool = True,
+        blind_mode: Optional[bool] = None,
+    ):
         self.origin = _local_origin(origin)
         self.audit_log = audit_log
-        self.tools = build_tools(allow_sandbox=allow_sandbox)
-        self.tool_map = {t["name"]: t for t in self.tools}
+        self.blind_mode = (os.environ.get("SIGNAL_BLIND_MODE") == "1") if blind_mode is None else bool(blind_mode)
+        self.allow_sandbox = bool(allow_sandbox) and (not self.blind_mode)
         self.http = build_opener(ProxyHandler({}), _NoRedirects())
+        self.base_tools = build_tools(allow_sandbox=self.allow_sandbox)
+        self.tools: List[Dict[str, Any]] = list(self.base_tools)
+        self.tool_map: Dict[str, Dict[str, Any]] = {t["name"]: t for t in self.tools}
+        self.protocol_tools: Dict[str, Dict[str, Any]] = {}
+        self._protocol_tools_loaded = False
         self.initialized = False
 
-    def _request(self, path: str, payload: Any = None, raw_bytes: bool = False) -> Any:
+    def _request(self, path: str, payload: Any = None, raw_bytes: bool = False, timeout: int = 30) -> Any:
         body = None if payload is None else json.dumps(payload, allow_nan=False).encode("utf-8")
         req = Request(self.origin + path, body, {"Content-Type": "application/json"} if body is not None else {})
         try:
-            with self.http.open(req, timeout=30) as resp:
+            with self.http.open(req, timeout=timeout) as resp:
                 data = resp.read(API_LIMIT + 1)
             if len(data) > API_LIMIT:
                 raise ServiceError("API response exceeded size limit")
@@ -185,6 +198,44 @@ class PlatformMcpBridge:
         except (URLError, OSError, ValueError) as exc:
             raise ServiceError(f"Platform API unavailable: {exc}") from exc
 
+    def refresh_protocol_tools(self) -> None:
+        """Discover protocol-pack interactive tools dynamically via the platform REST API."""
+        q = "1" if self.blind_mode else "0"
+        try:
+            resp = self._request(f"/api/v2/protocols/tools?blind_mode={q}", timeout=15)
+            discovered = resp.get("tools") if isinstance(resp, dict) else []
+        except ServiceError:
+            discovered = []
+
+        self.protocol_tools = {}
+        merged: List[Dict[str, Any]] = list(self.base_tools)
+        for item in discovered or []:
+            if not isinstance(item, dict):
+                continue
+            full_name = str(item.get("full_name") or "")
+            if not full_name or "__" not in full_name:
+                continue
+            if self.blind_mode and not item.get("blind_safe", False):
+                continue
+            schema = item.get("inputSchema")
+            if not isinstance(schema, dict):
+                schema = {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+            tool_def = {
+                "name": full_name,
+                "description": str(item.get("description") or ""),
+                "inputSchema": schema,
+            }
+            merged.append(tool_def)
+            self.protocol_tools[full_name] = {
+                "protocol": str(item.get("protocol") or full_name.split("__", 1)[0]),
+                "tool_name": str(item.get("name") or full_name.split("__", 1)[1]),
+                "blind_safe": bool(item.get("blind_safe", False)),
+                "schema": schema,
+            }
+        self.tools = merged
+        self.tool_map = {t["name"]: t for t in self.tools}
+        self._protocol_tools_loaded = True
+
     def _audit(self, name: str, args: Dict[str, Any], ok: bool) -> None:
         if not self.audit_log:
             return
@@ -195,6 +246,7 @@ class PlatformMcpBridge:
             "capture_id": args.get("capture_id"),
             "protocol": args.get("protocol"),
             "source_id": args.get("source_id"),
+            "blind_mode": self.blind_mode,
             "ok": ok,
         }
         try:
@@ -204,16 +256,35 @@ class PlatformMcpBridge:
             pass
 
     def _validate(self, name: str, args: Any) -> None:
+        if not self._protocol_tools_loaded:
+            self.refresh_protocol_tools()
+        if self.blind_mode and name == "run_sandbox_python":
+            raise InvalidArguments("run_sandbox_python is disabled in blind mode (SIGNAL_BLIND_MODE=1)")
         if name not in self.tool_map or not isinstance(args, dict):
+            if self.blind_mode and "__" in str(name):
+                raise InvalidArguments(f"Protocol interactive tool '{name}' is blocked in blind mode (SIGNAL_BLIND_MODE=1)")
             raise InvalidArguments("Unknown tool or invalid arguments")
         schema = self.tool_map[name]["inputSchema"]
-        unknown = set(args) - set(schema["properties"])
-        missing = set(schema["required"]) - set(args)
+        props = schema.get("properties") or {}
+        req = schema.get("required") or []
+        unknown = set(args) - set(props) if schema.get("additionalProperties", True) is False else set()
+        missing = set(req) - set(args)
         if unknown or missing:
             raise InvalidArguments(f"Invalid arguments for {name}: missing={sorted(missing)} unknown={sorted(unknown)}")
 
     def call_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         self._validate(name, args)
+        if name in self.protocol_tools:
+            meta = self.protocol_tools[name]
+            pid = quote(meta["protocol"], safe="")
+            tname = quote(meta["tool_name"], safe="")
+            return _safe_values(
+                self._request(
+                    f"/api/v2/protocols/{pid}/tools/{tname}",
+                    {"arguments": args, "blind_mode": self.blind_mode},
+                    timeout=120,
+                )
+            )
         if name == "list_protocols":
             return _safe_values(self._request("/api/v2/protocols"))
         if name == "get_protocol_skill":
@@ -272,6 +343,7 @@ class PlatformMcpBridge:
         if not self.initialized:
             raise InvalidArguments("Initialize the MCP session first")
         if method == "tools/list":
+            self.refresh_protocol_tools()
             return {"tools": self.tools}
         if method == "tools/call":
             name = params.get("name", "")
@@ -319,8 +391,9 @@ def main() -> None:
     parser.add_argument("--no-sandbox", action="store_true")
     opts = parser.parse_args()
 
-    allow_sandbox = (not opts.no_sandbox) and os.environ.get("SIGNAL_BLIND_MODE") != "1"
-    bridge = PlatformMcpBridge(opts.api, opts.audit_log, allow_sandbox=allow_sandbox)
+    blind_mode = os.environ.get("SIGNAL_BLIND_MODE") == "1"
+    allow_sandbox = (not opts.no_sandbox) and (not blind_mode)
+    bridge = PlatformMcpBridge(opts.api, opts.audit_log, allow_sandbox=allow_sandbox, blind_mode=blind_mode)
     for line in sys.stdin.buffer:
         if not line.strip():
             continue

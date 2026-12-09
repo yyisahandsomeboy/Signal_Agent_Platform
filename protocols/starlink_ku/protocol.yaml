@@ -28,3 +28,6 @@ metadata:
   is_default: true
   protocol_family: starlink_ku_downlink
   delivery_boundary: pre_descramble_ldpc_info_bits
+interactive_tools:
+  command: ["{python}", "{pack_dir}/tools_rpc.py"]
+  blind_safe_tools: []

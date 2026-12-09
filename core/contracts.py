@@ -131,6 +131,7 @@ class ProtocolSpec:
     supported_formats: List[str] = field(default_factory=list)
     default_mode: str = "standard"
     commands: Dict[str, List[str]] = field(default_factory=dict)
+    interactive_tools: Dict[str, Any] = field(default_factory=dict)
     skill_path: Optional[str] = None
     capabilities: List[str] = field(default_factory=list)
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -145,6 +146,8 @@ class ProtocolSpec:
             "supported_formats": self.supported_formats,
             "default_mode": self.default_mode,
             "stages": sorted(self.commands.keys()),
+            "has_interactive_tools": bool(self.interactive_tools.get("command")),
+            "blind_safe_tools": list(self.interactive_tools.get("blind_safe_tools") or []),
             "has_skill": bool(self.skill_path and Path(self.skill_path).is_file()),
             "capabilities": self.capabilities,
             "metadata": self.metadata,

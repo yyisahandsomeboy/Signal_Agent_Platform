@@ -11,13 +11,14 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
+import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .contracts import read_artifacts, read_events, read_json_optional
 from .paths import DATA_DIR, PLATFORM_ROOT, RUNS_DIR, UPSTREAM_DIR
-from .registry import ProtocolNotFound, ProtocolRegistry
+from .registry import ProtocolNotFound, ProtocolRegistry, ProtocolToolError
 from .sandbox import run_sandbox_python
 from .storage import IdempotencyConflict, PlatformStore
 from sources.registry import SourceRegistry
@@ -153,6 +154,13 @@ def make_handler(svc: PlatformService):
                         "protocols": svc.protocols.list_protocols(),
                     })
                     return
+                if path == "/api/v2/protocols/tools":
+                    blind = (os.environ.get("SIGNAL_BLIND_MODE") == "1") or (q1("blind_mode") == "1")
+                    self._send_json({
+                        "blind_mode": blind,
+                        "tools": svc.protocols.list_all_interactive_tools(blind_mode=blind),
+                    })
+                    return
                 if path.startswith("/api/v2/protocols/") and path.endswith("/skill"):
                     pid = unquote(path.split("/")[4])
                     spec = svc.protocols.get(pid)
@@ -219,7 +227,7 @@ def make_handler(svc: PlatformService):
                 self._send_json({"error": str(exc)}, status=404)
             except PermissionError as exc:
                 self._send_json({"error": str(exc)}, status=403)
-            except ValueError as exc:
+            except (ValueError, ProtocolToolError) as exc:
                 self._send_json({"error": str(exc)}, status=400)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=500)
@@ -318,7 +326,21 @@ def make_handler(svc: PlatformService):
                         return
 
                 # --- Isolated Python sandbox execution (for interactive DSH exploration) ---
+                # --- Dynamic protocol interactive tool invocation ---
+                if path.startswith("/api/v2/protocols/") and "/tools/" in path:
+                    parts = path.split("/")
+                    if len(parts) >= 7 and parts[5] == "tools":
+                        pid = unquote(parts[4])
+                        tname = unquote(parts[6])
+                        blind = (os.environ.get("SIGNAL_BLIND_MODE") == "1") or bool(body.get("blind_mode"))
+                        args = body.get("arguments") if isinstance(body.get("arguments"), dict) else {}
+                        res = svc.protocols.call_interactive_tool(pid, tname, args, blind_mode=blind)
+                        self._send_json(res)
+                        return
+
                 if path == "/api/v2/sandbox/python":
+                    if os.environ.get("SIGNAL_BLIND_MODE") == "1" or bool(body.get("blind_mode")):
+                        raise PermissionError("Sandbox execution is disabled in blind mode")
                     data_dir = None
                     run_id_arg = str(body["run_id"]) if body.get("run_id") else None
                     if body.get("capture_id"):

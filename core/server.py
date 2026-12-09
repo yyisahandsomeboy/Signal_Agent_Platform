@@ -320,17 +320,19 @@ def make_handler(svc: PlatformService):
                 # --- Isolated Python sandbox execution (for interactive DSH exploration) ---
                 if path == "/api/v2/sandbox/python":
                     data_dir = None
-                    if body.get("run_id"):
-                        candidate = (RUNS_DIR / str(body["run_id"])).resolve()
-                        if candidate.is_dir():
-                            data_dir = candidate
-                    elif body.get("capture_id"):
+                    run_id_arg = str(body["run_id"]) if body.get("run_id") else None
+                    if body.get("capture_id"):
                         cap = svc.store.get_capture(str(body["capture_id"]))
                         if cap:
                             data_dir = Path(cap["path"]).resolve().parent
+                    elif run_id_arg:
+                        candidate = (RUNS_DIR / run_id_arg).resolve()
+                        if candidate.is_dir():
+                            data_dir = candidate
                     res = run_sandbox_python(
                         str(body.get("code") or ""),
                         data_dir=data_dir,
+                        run_id=run_id_arg,
                         timeout_seconds=min(30, max(3, int(body.get("timeout_seconds") or 15))),
                     )
                     self._send_json(res)

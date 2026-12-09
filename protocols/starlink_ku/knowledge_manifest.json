@@ -1,0 +1,326 @@
+{
+  "protocol": "starlink_ku",
+  "sources": [
+    {
+      "path": "protocols/starlink_ku",
+      "globs": [
+        "*.md",
+        "*.py",
+        "*.m"
+      ]
+    },
+    {
+      "path": "upstream/docs",
+      "globs": [
+        "*.md"
+      ]
+    },
+    {
+      "path": "upstream/notes",
+      "globs": [
+        "*.md",
+        "*.txt"
+      ]
+    },
+    {
+      "path": "upstream/matlab",
+      "globs": [
+        "*.m"
+      ]
+    },
+    {
+      "path": "upstream/tools",
+      "globs": [
+        "*.py",
+        "*.cpp"
+      ]
+    }
+  ],
+  "exclude_path_parts": [
+    "judge_v1",
+    "private-policy.json",
+    "word-reference.json",
+    "test_knowledge_isolation"
+  ],
+  "blind_alias_groups": {
+    "mcs_3": [
+      "mcs 3",
+      "mcs3",
+      "mcs_3",
+      "code 3",
+      "code3",
+      "code_3",
+      "597f9a0a177f64f7230669968821c54a4ff396c78e65104969c641a0991e40da",
+      "597f9a0a177f",
+      "597f9a0a177f64f7"
+    ],
+    "mcs_5": [
+      "mcs 5",
+      "mcs5",
+      "mcs_5",
+      "code 5",
+      "code5",
+      "code_5",
+      "32d726304fe28aef6efe92c0627b5d698be249305019ee83772f7d9a2c5f1271",
+      "32d726304fe2",
+      "32d726304fe28aef",
+      "kb=4, m=512",
+      "kb=4,m=512",
+      "kb=4",
+      "k=1024, n=2048"
+    ],
+    "mcs_6": [
+      "mcs 6",
+      "mcs6",
+      "mcs_6",
+      "code 6",
+      "code6",
+      "code_6",
+      "d53134368644694a11c214d202636b22f69ee1abf6e9ea2077a83d1e52e498ec",
+      "d53134368644",
+      "d53134368644694a"
+    ],
+    "mcs_9": [
+      "mcs 9",
+      "mcs9",
+      "mcs_9",
+      "code 9",
+      "code9",
+      "code_9",
+      "ecbce9f47bf5b9bf7d70bb55f89ab7dfd143d600da758d044f9442026f27415f",
+      "ecbce9f47bf5",
+      "ecbce9f47bf5b9bf"
+    ],
+    "mcs_10": [
+      "mcs 10",
+      "mcs10",
+      "mcs_10",
+      "code 10",
+      "code10",
+      "code_10",
+      "668fbef93830d943b3c2e5b154d96e0d93f73657566dfb2fa2290cb702628e34",
+      "668fbef93830",
+      "668fbef93830d943"
+    ],
+    "mcs_12": [
+      "mcs 12",
+      "mcs12",
+      "mcs_12",
+      "code 12",
+      "code12",
+      "code_12",
+      "597f9a0a177f64f7230669968821c54a4ff396c78e65104969c641a0991e40da",
+      "597f9a0a177f",
+      "597f9a0a177f64f7"
+    ],
+    "mcs_21": [
+      "mcs 21",
+      "mcs21",
+      "mcs_21",
+      "code 21",
+      "code21",
+      "code_21",
+      "49ea2d7f32d1b09aaa77aa3cd320005405e7b8d3ec7cf1f1b6573fcba9920859",
+      "49ea2d7f32d1",
+      "49ea2d7f32d1b09a"
+    ],
+    "mcs_27": [
+      "mcs 27",
+      "mcs27",
+      "mcs_27",
+      "code 27",
+      "code27",
+      "code_27",
+      "597f9a0a177f64f7230669968821c54a4ff396c78e65104969c641a0991e40da",
+      "597f9a0a177f",
+      "597f9a0a177f64f7"
+    ],
+    "mcs_28": [
+      "mcs 28",
+      "mcs28",
+      "mcs_28",
+      "code 28",
+      "code28",
+      "code_28",
+      "ce976008177d5742cf935c2ad251caa68be6470aed0a3e54682ac2841e58a063",
+      "ce976008177d",
+      "ce976008177d5742"
+    ],
+    "mcs_35": [
+      "mcs 35",
+      "mcs35",
+      "mcs_35",
+      "code 35",
+      "code35",
+      "code_35",
+      "83d258a1eb0e3c8b0ad7c8a1c04b5265643b587a5d74e102781665b52236bd2b",
+      "83d258a1eb0e",
+      "83d258a1eb0e3c8b"
+    ],
+    "mcs_37": [
+      "mcs 37",
+      "mcs37",
+      "mcs_37",
+      "code 37",
+      "code37",
+      "code_37",
+      "cc7fe1cb7c77906d5af9cf61bbe2419959c22c2e4f2acf33084de02d2c1e9e6a",
+      "cc7fe1cb7c77",
+      "cc7fe1cb7c77906d"
+    ],
+    "mcs_39": [
+      "mcs 39",
+      "mcs39",
+      "mcs_39",
+      "code 39",
+      "code39",
+      "code_39",
+      "668fbef93830d943b3c2e5b154d96e0d93f73657566dfb2fa2290cb702628e34",
+      "668fbef93830",
+      "668fbef93830d943"
+    ],
+    "mcs_42": [
+      "mcs 42",
+      "mcs42",
+      "mcs_42",
+      "code 42",
+      "code42",
+      "code_42",
+      "6aa74489bd2b43f0da86d1d7897b9e8c9c833bbe88c88670198707e7756091c9",
+      "6aa74489bd2b",
+      "6aa74489bd2b43f0"
+    ],
+    "mcs_57": [
+      "mcs 57",
+      "mcs57",
+      "mcs_57",
+      "code 57",
+      "code57",
+      "code_57",
+      "9b4fe9750d505b7b825dc2771c9675205579c41a01b6669282a3b73be427f4d7",
+      "9b4fe9750d50",
+      "9b4fe9750d505b7b"
+    ],
+    "mcs_66": [
+      "mcs 66",
+      "mcs66",
+      "mcs_66",
+      "code 66",
+      "code66",
+      "code_66",
+      "67ca68519dcd317a7beadf862a7877dfdc34b96ccef1d3a4275870d8c7635c25",
+      "67ca68519dcd",
+      "67ca68519dcd317a"
+    ],
+    "mcs_68": [
+      "mcs 68",
+      "mcs68",
+      "mcs_68",
+      "code 68",
+      "code68",
+      "code_68",
+      "2ae50c1219042f8ec0197acb4e65592f946091ca8c05002d281e93e941e82597",
+      "2ae50c121904",
+      "2ae50c1219042f8e"
+    ],
+    "mcs_70": [
+      "mcs 70",
+      "mcs70",
+      "mcs_70",
+      "code 70",
+      "code70",
+      "code_70",
+      "1dcd835655c73fd06874f6975a3c07c98b04b3013d8e6bc7afb49f36a4c18026",
+      "1dcd835655c7",
+      "1dcd835655c73fd0"
+    ],
+    "mcs_71": [
+      "mcs 71",
+      "mcs71",
+      "mcs_71",
+      "code 71",
+      "code71",
+      "code_71",
+      "ea6fb401668aa291f507f7bf42e585bc8c0ebcf767ce45f1b41d0fd48d64b8f9",
+      "ea6fb401668a",
+      "ea6fb401668aa291"
+    ],
+    "mcs_75": [
+      "mcs 75",
+      "mcs75",
+      "mcs_75",
+      "code 75",
+      "code75",
+      "code_75",
+      "f14cfd6ae0e05e9641ef85b092e3a5bb6f5ad812a349989710423155595e2ef5",
+      "f14cfd6ae0e0",
+      "f14cfd6ae0e05e96"
+    ],
+    "mcs_78": [
+      "mcs 78",
+      "mcs78",
+      "mcs_78",
+      "code 78",
+      "code78",
+      "code_78",
+      "c61b6cfff10667ccfcb5d19bf38ce39cf4e0711fb1d66906618e3b25637bf879",
+      "c61b6cfff106",
+      "c61b6cfff10667cc"
+    ],
+    "mcs_81": [
+      "mcs 81",
+      "mcs81",
+      "mcs_81",
+      "code 81",
+      "code81",
+      "code_81",
+      "ade713e7ec672eadb7cb1c19ad5375752a4a26ee0142caa35c0c45f5f5db9084",
+      "ade713e7ec67",
+      "ade713e7ec672ead"
+    ],
+    "mcs_85": [
+      "mcs 85",
+      "mcs85",
+      "mcs_85",
+      "code 85",
+      "code85",
+      "code_85",
+      "67ca68519dcd317a7beadf862a7877dfdc34b96ccef1d3a4275870d8c7635c25",
+      "67ca68519dcd",
+      "67ca68519dcd317a"
+    ],
+    "mcs_88": [
+      "mcs 88",
+      "mcs88",
+      "mcs_88",
+      "code 88",
+      "code88",
+      "code_88",
+      "1dcd835655c73fd06874f6975a3c07c98b04b3013d8e6bc7afb49f36a4c18026",
+      "1dcd835655c7",
+      "1dcd835655c73fd0"
+    ],
+    "mcs_92": [
+      "mcs 92",
+      "mcs92",
+      "mcs_92",
+      "code 92",
+      "code92",
+      "code_92",
+      "852d04b365ebe5a4c3904b6855a5ee43f5ecf955bd441748e5ca21f00bd7c1a6",
+      "852d04b365eb",
+      "852d04b365ebe5a4"
+    ],
+    "mcs_93": [
+      "mcs 93",
+      "mcs93",
+      "mcs_93",
+      "code 93",
+      "code93",
+      "code_93",
+      "ede4e9bc99aa36db7c4771b0d6d67d0dba24ed0ea92ed002554bfaae040bd682",
+      "ede4e9bc99aa",
+      "ede4e9bc99aa36db"
+    ]
+  }
+}

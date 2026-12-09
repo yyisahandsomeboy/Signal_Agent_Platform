@@ -88,6 +88,13 @@ def build_tools(allow_sandbox: bool = True) -> List[Dict[str, Any]]:
             "run_id": ID_SCHEMA,
             "path": {"type": "string", "minLength": 1, "maxLength": 240},
         }, ["run_id", "path"]),
+        _tool("search_knowledge", "在协议知识库与源码符号索引中按关键词精确检索文档段落、函数签名与行号区间（盲测态自动先过滤封存等价族再召回）。", {
+            "query": {"type": "string", "minLength": 1, "maxLength": 240},
+            "protocol": ID_SCHEMA,
+            "kind": {"type": "string", "enum": ["all", "code", "doc"]},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+            "blocked_terms": {"type": "array", "items": {"type": "string", "maxLength": 120}},
+        }, ["query"]),
         _tool("iq_captures", "[兼容别名] 列出已登记的离线与实时信号采集。", {}),
         _tool("iq_runs", "[兼容别名] 列出分析运行与状态。", {}),
         _tool("iq_start", "[兼容别名] 使用默认协议或指定 protocol 启动采集分析。", {
@@ -325,6 +332,14 @@ class PlatformMcpBridge:
             raw = self._request(f"/api/v2/runs/{rid}/artifact?path={quote(args['path'], safe='')}", raw_bytes=True)
             text = raw[:16000].decode("utf-8", errors="replace")
             return {"run_id": args["run_id"], "path": args["path"], "bytes": len(raw), "truncated": len(raw) > 16000, "content": text}
+        if name == "search_knowledge":
+            payload = dict(args)
+            if self.blind_mode:
+                env_blocked = [x.strip() for x in os.environ.get("SIGNAL_BLIND_BLOCKED_TERMS", "").split(",") if x.strip()]
+                merged_blocked = list(payload.get("blocked_terms") or []) + env_blocked
+                payload["blocked_terms"] = merged_blocked
+                payload["blind_mode"] = True
+            return _safe_values(self._request("/api/v2/knowledge/search", payload))
         if name == "run_sandbox_python":
             return _safe_values(self._request("/api/v2/sandbox/python", args))
         raise InvalidArguments(f"Unhandled tool: {name}")

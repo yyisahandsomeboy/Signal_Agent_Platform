@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .contracts import read_artifacts, read_events, read_json_optional
 from .paths import DATA_DIR, PLATFORM_ROOT, RUNS_DIR, UPSTREAM_DIR
 from .registry import ProtocolNotFound, ProtocolRegistry, ProtocolToolError
+from .knowledge import search_knowledge
 from .sandbox import run_sandbox_python
 from .storage import IdempotencyConflict, PlatformStore
 from sources.registry import SourceRegistry
@@ -337,6 +338,25 @@ def make_handler(svc: PlatformService):
                         res = svc.protocols.call_interactive_tool(pid, tname, args, blind_mode=blind)
                         self._send_json(res)
                         return
+
+                # --- Knowledge & source symbol search (with blind-mode blocked_terms pre-filter) ---
+                if path == "/api/v2/knowledge/search":
+                    q = str(body.get("query") or "").strip()
+                    if not q:
+                        raise ValueError("query is required")
+                    blocked = list(body.get("blocked_terms") or [])
+                    if os.environ.get("SIGNAL_BLIND_MODE") == "1" or bool(body.get("blind_mode")):
+                        env_b = [x.strip() for x in os.environ.get("SIGNAL_BLIND_BLOCKED_TERMS", "").split(",") if x.strip()]
+                        blocked.extend(env_b)
+                    res = search_knowledge(
+                        q,
+                        protocol=body.get("protocol"),
+                        kind=str(body.get("kind") or "all"),
+                        limit=int(body.get("limit") or 5),
+                        blocked_terms=blocked if blocked else None,
+                    )
+                    self._send_json(res)
+                    return
 
                 if path == "/api/v2/sandbox/python":
                     if os.environ.get("SIGNAL_BLIND_MODE") == "1" or bool(body.get("blind_mode")):

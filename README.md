@@ -523,3 +523,18 @@ rm -rf protocols/uav_demo
 | 作业停在 `needs_input` | 裸 IQ 缺少 `sample_rate_hz` 或 `format`（协议包返回退出码 `2`） | 调用 `resume_run` 或 `POST /api/v2/runs/<id>/resume` 补填参数后自动继续 |
 | 作业停在 `paused` | 达到 `budget_seconds` 预算上限或服务中途重启 | 调用 `resume_run` 补充预算秒数即可从检查点续跑 |
 | `scripts/check_decoupling.py` 报错 | 在 `core/` 或 `sources/` 中误写入了协议专有标识符 | 将协议专有逻辑移回 `protocols/<id>/` 后重跑红线检查 |
+
+---
+
+## 八、P1 Harness 升级与 P2 Starlink L1→L5 纵深能力（v0.2.0-p1-p2）
+
+在 `v0.1.0-decoupled` 三维解耦基线之上，`v0.2.0-p1-p2` 新增 8 大工作包能力，同时保持底座 `core/` 与 `sources/` 零协议污染、西电 18 帧 `620/620` 零退化及原有 `8765/13080` 服务无损并存：
+
+1. **沙箱物理层标准库与产物自动回收（WP1.2 / G02）**：新增 `core/signal_kit/{io_utils,spectral,gf2_utils,plot_svg}.py`，`core/sandbox.py` 以只读挂载 `/opt/signal_kit`（`import signal_kit as sk`），自动回收 `/work/exports/` 白名单产物（`.svg/.png/.json/.csv/.txt/.bin`，单文件 `<=16 MiB`，最多 12 个）并归档至关联运行的 `artifacts.json`。
+2. **协议细粒度交互工具动态透传与双态门控（WP1.1 / G01）**：协议包通过 `protocol.yaml` 的 `interactive_tools` 声明 CLI JSON-RPC 入口（`protocols/starlink_ku/tools_rpc.py`），外层 MCP 自动注册为 `<protocol_id>__<tool>`；`SIGNAL_BLIND_MODE=1` 盲测态强制隐藏并拦截 `run_sandbox_python` 与非 `blind_safe_tools` 协议探针。
+3. **协议知识与源码符号精确检索（WP1.4 / G04）**：`core/knowledge.py` + `protocols/starlink_ku/knowledge_manifest.json` 暴露 `search_knowledge` MCP 工具，盲测态按等价族别名表在召回前先剔除封存条目，实现零泄漏检索。
+4. **检查点寻址局部增量重跑与三层可比性校验（WP1.3 / G03）**：`start_run` / `POST /api/v2/runs` 支持 `parent_run_id + scope` 只读复用父运行前端检查点秒级增量重跑；`compare_runs` / `/api/v2/runs/compare` 强制执行输入指纹、协议与范围/分母三层前置校验。
+5. **Starlink L4→L5 系统位解扰、MAC 描述符与 CRC-24（WP2.1 / G05–G06）**：`protocols/starlink_ku/receiver_v1/mac_layer.py` 在保持解扰前 `info_ref`（`msb0`）不变的前提下，完成逐码字 `0x01FB` 解扰、`descrambled_ref` 导出、MAC 头 `0x1F21C5` CRC-24 校验（自检向量 `"123456789" -> 0x95B528`）、Type-A/Type-B 描述符长度闭合与失败码字缺口掩码传播，输出分母显式分列的 `receiver/mac_summary.json`。
+6. **Starlink 前端四大诊断配方（WP2.2 / G07–G09）**：`protocols/starlink_ku/diagnostics/` 提供 `sync_alias_inspect`、`cfo_sfo_ablation`（锁定 8 行 FIT 奇行 / 8 行 EVAL 偶行导频，拒绝在频域归档上伪造时域 SFO 重采样）、`pn_polarity_check` 与 `boundary_nll_scan`（含 SVG 曲线输出），通过 `starlink_ku__*` 暴露。
+7. **困难码字三级自适应重译与证据等级（WP2.3 / G10）**：`protocols/starlink_ku/receiver_v1/adaptive_retry.py` 集成邻字信道重校准、高码率删余扩展稀疏译码图与 LLR 温度/微移扫描，执行 `Hc==0`、重编码一致、奇偶硬判符合率 `>=0.88`、平均带符号 LLR `>0` 与 MAC 交叉核验四道硬门槛；码型注册记录附带 `verification_tier` 枚举。
+8. **Starlink Ku 体制指纹预检探针（WP2.4 / G11）**：`protocols/starlink_ku/fingerprint.py` 提供轻量四特征预检（带宽、中心 DC 凹陷、PSS 128 点滞后 vs 96/160 负对照、~1.333 ms 帧周期），衔接陌生 IQ 初探到专用接收。

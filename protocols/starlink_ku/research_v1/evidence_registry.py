@@ -105,8 +105,31 @@ class Registry:
         return self.transaction(op)
     def opened(self,key):
         self.db.execute("UPDATE claims SET opened=1 WHERE case_id=? AND role='holdout'",(key,))
+    def verification_tier(self, mcs: int) -> str:
+        rows = list(self.db.execute("SELECT DISTINCT capture, frame FROM claims WHERE mcs=? AND opened=1", (int(mcs),)))
+        caps = {r["capture"] for r in rows if r["capture"]}
+        frames = {(r["capture"], r["frame"]) for r in rows if r["frame"]}
+        return classify_verification_tier(len(caps), len(frames))
+
     def describe(self,key):
-        rows=list(self.db.execute("SELECT origin,opened,role,sha FROM claims WHERE case_id=? AND slot='3'",(key,)))
-        if not rows:return {'status':'historical_unindexed','fresh_count':0}
-        row=rows[0];return {'status':'fresh_reserved' if row['origin']=='new' else 'historical_replay',
-                            'fresh_count':int(row['origin']=='new' and row['opened']), 'holdout_opened':bool(row['opened']),'holdout_sha256':row['sha']}
+        rows=list(self.db.execute("SELECT origin,opened,role,sha,mcs FROM claims WHERE case_id=? AND slot='3'",(key,)))
+        if not rows:return {'status':'historical_unindexed','fresh_count':0,'verification_tier':'tier_1_intra_frame_holdout'}
+        row=rows[0];tier=self.verification_tier(row['mcs'])
+        return {'status':'fresh_reserved' if row['origin']=='new' else 'historical_replay',
+                'fresh_count':int(row['origin']=='new' and row['opened']), 'holdout_opened':bool(row['opened']),'holdout_sha256':row['sha'],
+                'verification_tier':tier}
+
+
+VERIFICATION_TIERS = (
+    "tier_1_intra_frame_holdout",
+    "tier_2_multi_frame_same_capture",
+    "tier_3_cross_capture_verified",
+)
+
+
+def classify_verification_tier(distinct_captures: int, distinct_frames: int) -> str:
+    if distinct_captures >= 2:
+        return "tier_3_cross_capture_verified"
+    if distinct_frames >= 2:
+        return "tier_2_multi_frame_same_capture"
+    return "tier_1_intra_frame_holdout"

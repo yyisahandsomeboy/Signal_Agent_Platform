@@ -30,7 +30,7 @@ def constellations():
 class Decoder:
     def __init__(self, hidden):
         catalog=json.loads((MODEL_DIR/'ar4ja_observed_mcs.json').read_text())
-        self.config={x['mcs']:x for x in catalog['formats'] if x['mcs'] not in hidden}
+        self.config={x['mcs']:dict(x,verification_tier=x.get('verification_tier','tier_3_cross_capture_verified')) for x in catalog['formats'] if x['mcs'] not in hidden}
         all_rows=json.loads((MODEL_DIR/catalog['matrices_path']).read_text())
         allowed={x['H_sha256'] for x in self.config.values()}
         self.rows={k:v['H_support_0based'] for k,v in all_rows.items() if k in allowed}

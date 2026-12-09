@@ -138,6 +138,7 @@ class PlatformStore:
 
     @staticmethod
     def _row_to_run(row: sqlite3.Row) -> Dict[str, Any]:
+        opts = json.loads(row["options_json"] or "{}")
         return {
             "id": row["id"],
             "capture_id": row["capture_id"],
@@ -146,7 +147,9 @@ class PlatformStore:
             "state": row["state"],
             "stage": row["stage"],
             "request_key": row["request_key"],
-            "options": json.loads(row["options_json"] or "{}"),
+            "parent_run_id": opts.get("parent_run_id"),
+            "scope": opts.get("scope"),
+            "options": opts,
             "summary": json.loads(row["summary_json"] or "{}"),
             "error": row["error"],
             "message": row["message"],
@@ -240,9 +243,33 @@ class PlatformStore:
         mode: str = "standard",
         options: Optional[Dict[str, Any]] = None,
         request_key: Optional[str] = None,
+        parent_run_id: Optional[str] = None,
+        scope: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         opts = dict(options or {})
         opts.setdefault("budget_seconds", 3600)
+        if parent_run_id is not None:
+            opts["parent_run_id"] = str(parent_run_id)
+        if scope is not None:
+            opts["scope"] = dict(scope)
+        eff_parent = opts.get("parent_run_id")
+
+        if eff_parent:
+            parent_run = self.get_run(str(eff_parent))
+            if not parent_run:
+                raise ValueError(f"PARENT_RUN_NOT_FOUND: parent_run_id '{eff_parent}' does not exist")
+            parent_cap = self.get_capture(parent_run["capture_id"])
+            cur_cap = self.get_capture(capture_id)
+            if (
+                not parent_cap
+                or not cur_cap
+                or parent_run["capture_id"] != capture_id
+                or parent_cap["sha256"] != cur_cap["sha256"]
+            ):
+                raise ValueError(
+                    f"PARENT_INPUT_MISMATCH: parent_run_id '{eff_parent}' capture/input_sha256 does not match '{capture_id}'"
+                )
+
         fingerprint_obj = {
             "capture_id": capture_id,
             "protocol": protocol,

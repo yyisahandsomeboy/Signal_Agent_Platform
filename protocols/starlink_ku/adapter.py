@@ -47,7 +47,149 @@ def _collect_artifacts(out_dir: Path) -> List[Dict[str, Any]]:
     return items
 
 
+def _stage_receive_incremental(manifest: Dict[str, Any], out_dir: Path) -> int:
+    """Fast read-only checkpoint reuse from `parent_run_dir` for scoped single/multi-frame rerun."""
+    run_id = manifest["run_id"]
+    capture = manifest["capture"]
+    options = manifest.get("options") or {}
+    scope = manifest.get("scope") or {}
+    parent_run_id = str(manifest["parent_run_id"])
+    parent_rec = Path(manifest["parent_run_dir"]) / "receiver"
+    if not parent_rec.is_dir():
+        raise FileNotFoundError(f"Parent receiver checkpoint directory missing: {parent_rec}")
+
+    rec_dir = out_dir / "receiver"
+    rec_dir.mkdir(parents=True, exist_ok=True)
+    scope_ids = [str(x) for x in (scope.get("ids") or [])]
+    scope_set = set(scope_ids)
+
+    selected_frames: List[Dict[str, Any]] = []
+    reused_artifacts: List[str] = []
+    input_level = capture.get("input_level", "raw_iq")
+
+    if (parent_rec / "frontend.json").is_file():
+        parent_meta = json.loads((parent_rec / "frontend.json").read_text(encoding="utf-8"))
+        reused_artifacts.append("receiver/frontend.json")
+        for idx, fr in enumerate(parent_meta.get("frames") or []):
+            fid = str(fr.get("frame_id") or f"T{idx:02d}")
+            if scope_set and fid not in scope_set:
+                continue
+            src_soft = (parent_rec / str(fr["soft_ref"])).resolve()
+            if not src_soft.is_file():
+                raise FileNotFoundError(f"Parent checkpoint soft grid missing: {src_soft}")
+            link_name = f"reused_{fid}.cf32"
+            link_path = rec_dir / link_name
+            if link_path.exists() or link_path.is_symlink():
+                link_path.unlink()
+            os.symlink(src_soft, link_path)
+            reused_artifacts.append(f"receiver/{fr['soft_ref']}")
+            fr_copy = dict(fr, frame_id=fid, soft_ref=link_name)
+            selected_frames.append(fr_copy)
+        meta_out = {k: v for k, v in parent_meta.items() if k != "frames"}
+        meta_out["frames"] = selected_frames
+    elif (parent_rec / "frames").is_dir():
+        input_level = "observed_frequency_grid"
+        for fdir in sorted((parent_rec / "frames").iterdir()):
+            if not fdir.is_dir():
+                continue
+            fid = fdir.name
+            if scope_set and fid not in scope_set:
+                continue
+            fpath = fdir / "frontend.json"
+            if not fpath.is_file():
+                continue
+            fmeta = json.loads(fpath.read_text(encoding="utf-8"))
+            for fr in fmeta.get("frames") or []:
+                src_soft = (fdir / str(fr["soft_ref"])).resolve()
+                link_name = f"reused_{fid}.cf32"
+                link_path = rec_dir / link_name
+                if link_path.exists() or link_path.is_symlink():
+                    link_path.unlink()
+                os.symlink(src_soft, link_path)
+                reused_artifacts.append(f"receiver/frames/{fid}/frontend.json")
+                reused_artifacts.append(f"receiver/frames/{fid}/{fr['soft_ref']}")
+                selected_frames.append(dict(fr, frame_id=fid, soft_ref=link_name))
+        meta_out = {"input_layer": input_level, "frames": selected_frames}
+    else:
+        raise FileNotFoundError(f"No reusable frontend checkpoint found under {parent_rec}")
+
+    if not selected_frames:
+        raise ValueError(f"Scope ids {scope_ids!r} matched 0 frames in parent run {parent_run_id}")
+
+    atomic_write_json(rec_dir / "frontend.json", meta_out)
+    append_event(
+        out_dir,
+        "receive",
+        f"复用父运行 {parent_run_id} 前端检查点，增量重算 {len(selected_frames)} 帧：{sorted(f['frame_id'] for f in selected_frames)}",
+    )
+
+    from receiver_v1.decode import finish
+    from receiver_v1.mac_layer import process_receiver_dir
+
+    hide_mcs = {int(x) for x in (options.get("hide_mcs") or [])}
+    inputs_doc = {
+        "sha256": capture["sha256"],
+        "input_layer": input_level,
+        "parent_run_id": parent_run_id,
+        "scope": scope,
+    }
+    finish(rec_dir, inputs_doc, meta_out, hide_mcs, quiet=True)
+    mac_sum = process_receiver_dir(rec_dir)
+
+    result = read_json_optional(rec_dir / "result.json", {})
+    counts = result.get("counts") or {}
+    frames = result.get("frames") or []
+    hdr_layer = mac_sum.get("mac_header_layer") or {}
+    rec_layer = mac_sum.get("mac_record_layer") or {}
+
+    lineage = {
+        "parent_run_id": parent_run_id,
+        "reused_artifacts": reused_artifacts,
+        "recomputed_stages": ["decode", "mac"],
+        "scope": scope,
+    }
+    write_artifacts(out_dir, _collect_artifacts(out_dir))
+    doc = write_summary(
+        out_dir,
+        run_id=run_id,
+        protocol="starlink_ku",
+        status="completed",
+        input_sha256=capture["sha256"],
+        metrics={
+            "input_level": input_level,
+            "accepted_frames": len(frames),
+            "frames": len(frames),
+            "declared_words": counts.get("declared"),
+            "attempted_words": counts.get("attempted"),
+            "decoded_words": counts.get("decoded"),
+            "mac_headers_crc24_passed": hdr_layer.get("mac_headers_crc24_passed"),
+            "mac_headers_candidates": hdr_layer.get("mac_headers_candidates"),
+            "records_complete": rec_layer.get("records_complete"),
+            "records_with_codeword_gaps": rec_layer.get("records_with_codeword_gaps"),
+            "records_declared": rec_layer.get("records_declared"),
+        },
+        message=(
+            f"检查点增量重跑完成（复用 {parent_run_id}）：{len(frames)} 帧，"
+            f"{counts.get('decoded', 0)}/{counts.get('declared', 0)} 字译码通过，"
+            f"MAC 头 CRC-24 {hdr_layer.get('mac_headers_crc24_passed', 0)}/{hdr_layer.get('mac_headers_candidates', 0)} 通过"
+        ),
+        protocol_data={
+            "receiver_counts": counts,
+            "frame_ids": [f.get("frame_id") for f in frames],
+            "mac_summary": {
+                k: mac_sum.get(k)
+                for k in ("ldpc_layer", "mac_header_layer", "mac_record_layer", "cross_frame_rlc_candidates")
+            },
+        },
+    )
+    doc["lineage"] = lineage
+    atomic_write_json(out_dir / "summary.json", doc)
+    return 0
+
+
 def _stage_receive(manifest: Dict[str, Any], out_dir: Path) -> int:
+    if manifest.get("parent_run_dir") and manifest.get("scope"):
+        return _stage_receive_incremental(manifest, out_dir)
     run_id = manifest["run_id"]
     capture = manifest["capture"]
     options = manifest.get("options") or {}

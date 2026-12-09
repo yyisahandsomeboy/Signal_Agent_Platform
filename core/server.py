@@ -107,6 +107,91 @@ class PlatformService:
             "artifacts": artifacts,
         }
 
+    def compare_runs(self, run_a_id: str, run_b_id: str) -> Dict[str, Any]:
+        """Pairwise run comparison with 3-tier comparability pre-check."""
+        da = self.run_detail(run_a_id)
+        db = self.run_detail(run_b_id)
+        ra, rb = da["run"], db["run"]
+        ca, cb = da["capture"] or {}, db["capture"] or {}
+        sa, sb = da["summary"] or {}, db["summary"] or {}
+        ma = dict(sa.get("metrics") or {})
+        mb = dict(sb.get("metrics") or {})
+
+        sha_a = sa.get("input_sha256") or ca.get("sha256")
+        sha_b = sb.get("input_sha256") or cb.get("sha256")
+        scope_a = ra.get("scope") or (sa.get("lineage") or {}).get("scope")
+        scope_b = rb.get("scope") or (sb.get("lineage") or {}).get("scope")
+
+        base_resp: Dict[str, Any] = {
+            "run_a": run_a_id,
+            "run_b": run_b_id,
+            "protocol_a": ra["protocol"],
+            "protocol_b": rb["protocol"],
+            "input_sha256_a": sha_a,
+            "input_sha256_b": sha_b,
+            "scope_a": scope_a,
+            "scope_b": scope_b,
+            "metrics_a": ma,
+            "metrics_b": mb,
+            "deltas": [],
+        }
+
+        # Tier 1: Input fingerprint check
+        if sha_a != sha_b:
+            base_resp["comparability"] = "INPUT_MISMATCH"
+            base_resp["causal_attribution_allowed"] = False
+            base_resp["reason"] = "两次运行对应的输入原件 SHA-256 不同，禁止直接做差。"
+            return base_resp
+
+        # Tier 2: Protocol check
+        if ra["protocol"] != rb["protocol"]:
+            base_resp["comparability"] = "PROTOCOL_MISMATCH"
+            base_resp["causal_attribution_allowed"] = False
+            base_resp["reason"] = "两次运行使用的协议包不同，不可直接比较指标。"
+            return base_resp
+
+        # Tier 3: Scope and denominator check
+        def _norm_scope(sc: Any) -> Any:
+            if not sc:
+                return None
+            return {
+                "unit": sc.get("unit"),
+                "ids": sorted(str(x) for x in (sc.get("ids") or [])),
+            }
+
+        denom_keys = ("frames", "accepted_frames", "declared_words", "total_samples", "inspected_samples")
+        denom_diffs = []
+        for k in denom_keys:
+            if k in ma and k in mb and ma[k] is not None and mb[k] is not None and ma[k] != mb[k]:
+                denom_diffs.append({"metric": k, "run_a": ma[k], "run_b": mb[k]})
+
+        if _norm_scope(scope_a) != _norm_scope(scope_b) or denom_diffs:
+            base_resp["comparability"] = "SCOPE_OR_DENOMINATOR_MISMATCH"
+            base_resp["causal_attribution_allowed"] = False
+            base_resp["denominator_mismatches"] = denom_diffs
+            base_resp["reason"] = "两次运行的覆盖范围（scope）或样本分母不一致，不可直接做因果归因。"
+            return base_resp
+
+        # Comparable: compute deltas for all shared numeric metrics
+        deltas = []
+        for k in sorted(set(ma.keys()) & set(mb.keys())):
+            va, vb = ma[k], mb[k]
+            if isinstance(va, bool) or isinstance(vb, bool):
+                continue
+            if isinstance(va, (int, float)) and isinstance(vb, (int, float)):
+                deltas.append({
+                    "metric": k,
+                    "run_a": va,
+                    "run_b": vb,
+                    "delta_b_minus_a": round(float(vb) - float(va), 6),
+                })
+
+        base_resp["comparability"] = "COMPARABLE"
+        base_resp["causal_attribution_allowed"] = True
+        base_resp["reason"] = "同输入、同协议、同范围与同分母，可直接对比差值。"
+        base_resp["deltas"] = deltas
+        return base_resp
+
 
 def make_handler(svc: PlatformService):
     class Handler(BaseHTTPRequestHandler):
@@ -190,6 +275,14 @@ def make_handler(svc: PlatformService):
                     return
 
                 # --- Runs (v2 + legacy /api/iq/runs alias) ---
+                if path == "/api/v2/runs/compare":
+                    ra = q1("run_a") or ""
+                    rb = q1("run_b") or ""
+                    if not ra or not rb:
+                        raise ValueError("run_a and run_b query parameters are required")
+                    self._send_json(svc.compare_runs(ra, rb))
+                    return
+
                 if path in ("/api/v2/runs", "/api/iq/runs"):
                     proto = q1("protocol")
                     self._send_json({"runs": svc.store.list_runs(protocol=proto)})
@@ -274,6 +367,15 @@ def make_handler(svc: PlatformService):
                         self._send_json({"capture": cap}, status=201)
                         return
 
+                # --- Compare two runs (3-tier comparability pre-check) ---
+                if path == "/api/v2/runs/compare":
+                    ra = str(body.get("run_a") or "").strip()
+                    rb = str(body.get("run_b") or "").strip()
+                    if not ra or not rb:
+                        raise ValueError("run_a and run_b are required")
+                    self._send_json(svc.compare_runs(ra, rb))
+                    return
+
                 # --- Start analysis run ---
                 if path in ("/api/v2/runs", "/api/iq/runs"):
                     cid = str(body.get("capture_id") or "")
@@ -292,6 +394,8 @@ def make_handler(svc: PlatformService):
                         mode=str(body.get("mode") or "standard"),
                         options=options,
                         request_key=body.get("request_key"),
+                        parent_run_id=body.get("parent_run_id"),
+                        scope=body.get("scope"),
                     )
                     if run["state"] == "queued":
                         if body.get("sync"):

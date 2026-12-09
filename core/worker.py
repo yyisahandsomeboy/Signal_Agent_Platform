@@ -142,6 +142,15 @@ class PlatformWorker:
                 raise ValueError("采集原件指纹已变化，请重新登记")
 
             # Write immutable run manifest for protocol pack CLI
+            parent_run_id = run.get("parent_run_id") or options.get("parent_run_id")
+            scope = run.get("scope") or options.get("scope")
+            parent_run_dir = None
+            if parent_run_id:
+                cand_parent = (RUNS_DIR / str(parent_run_id)).resolve()
+                if not str(cand_parent).startswith(str(RUNS_DIR.resolve())) or not cand_parent.is_dir():
+                    raise ValueError(f"PARENT_RUN_DIR_MISSING: parent_run_id '{parent_run_id}' artifacts unavailable")
+                parent_run_dir = str(cand_parent)
+
             manifest = {
                 "run_id": run_id,
                 "protocol": spec.id,
@@ -149,6 +158,9 @@ class PlatformWorker:
                 "mode": run["mode"],
                 "capture": capture,
                 "options": options,
+                "parent_run_id": parent_run_id,
+                "parent_run_dir": parent_run_dir,
+                "scope": scope,
                 "created_at": utc_now(),
             }
             manifest_path = run_dir / "manifest.json"
@@ -207,6 +219,21 @@ class PlatformWorker:
                     "metrics": {"executed_stages": executed_stages, "artifact_count": len(artifacts)},
                     "message": "执行完成",
                     "protocol_data": {},
+                }
+                if parent_run_id:
+                    summary["lineage"] = {
+                        "parent_run_id": parent_run_id,
+                        "reused_artifacts": [],
+                        "recomputed_stages": executed_stages,
+                        "scope": scope,
+                    }
+                atomic_write_json(run_dir / "summary.json", summary)
+            elif parent_run_id and "lineage" not in summary:
+                summary["lineage"] = {
+                    "parent_run_id": parent_run_id,
+                    "reused_artifacts": [],
+                    "recomputed_stages": executed_stages,
+                    "scope": scope,
                 }
                 atomic_write_json(run_dir / "summary.json", summary)
 

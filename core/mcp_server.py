@@ -64,16 +64,23 @@ def build_tools(allow_sandbox: bool = True) -> List[Dict[str, Any]]:
             "format": {"type": "string", "maxLength": 32},
             "protocol_hint": ID_SCHEMA,
         }, ["path"]),
-        _tool("start_run", "对指定采集发起分析作业。可指定 protocol（默认使用平台默认协议包），支持幂等 request_key。", {
+        _tool("start_run", "对指定采集发起分析作业。可指定 protocol、parent_run_id 与 scope 进行检查点局部增量重跑，支持幂等 request_key。", {
             "capture_id": ID_SCHEMA,
             "protocol": ID_SCHEMA,
             "request_key": ID_SCHEMA,
+            "parent_run_id": ID_SCHEMA,
+            "scope": {"type": "object"},
+            "options": {"type": "object"},
             "sample_rate_hz": {"type": "number", "exclusiveMinimum": 0},
             "format": {"type": "string", "maxLength": 32},
             "budget_seconds": {"type": "integer", "minimum": 1},
             "enable_research": {"type": "boolean"},
             "sync": {"type": "boolean"},
         }, ["capture_id", "request_key"]),
+        _tool("compare_runs", "对两次运行执行三层可比性前置校验（输入指纹/协议/范围与分母），同口径时输出共同指标差值表。", {
+            "run_a": ID_SCHEMA,
+            "run_b": ID_SCHEMA,
+        }, ["run_a", "run_b"]),
         _tool("list_runs", "列出历史与进行中的分析作业，可按 protocol 过滤。", {"protocol": ID_SCHEMA}),
         _tool("get_run", "查询指定作业的运行状态、通用指标摘要、协议扩展数据、阶段事件与产物列表。", {"run_id": ID_SCHEMA}, ["run_id"]),
         _tool("resume_run", "补充缺失的采样率/格式或追加预算，恢复处于 needs_input/paused 状态的作业。", {
@@ -312,6 +319,8 @@ class PlatformMcpBridge:
             return _safe_values(self._request("/api/v2/captures", args))
         if name in ("start_run", "iq_start"):
             return _safe_values(self._request("/api/v2/runs", args))
+        if name == "compare_runs":
+            return _safe_values(self._request("/api/v2/runs/compare", args))
         if name in ("list_runs", "iq_runs"):
             q = f"?protocol={quote(args['protocol'], safe='')}" if args.get("protocol") else ""
             return _safe_values(self._request("/api/v2/runs" + q))

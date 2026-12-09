@@ -38,6 +38,7 @@ def _collect_artifacts(out_dir: Path) -> List[Dict[str, Any]]:
     for rel, kind, label in (
         ("receiver/result.json", "report", "接收机完整结果 (receiver/result.json)"),
         ("receiver/frontend.json", "report", "前端同步与配置头记录"),
+        ("receiver/mac_summary.json", "report", "L4->L5 解扰与 MAC 头 CRC-24 账本 (receiver/mac_summary.json)"),
         ("research/report.json", "report", "未知 MCS 研究与留出评分报告"),
         ("assessment.json", "report", "独立裁判逐比特验收报告"),
     ):
@@ -70,6 +71,15 @@ def _stage_receive(manifest: Dict[str, Any], out_dir: Path) -> int:
             return proc.returncode
         result = read_json_optional(rec_dir / "result.json", {})
         counts = result.get("counts") or {}
+        from receiver_v1.mac_layer import process_receiver_dir
+        mac_sum = process_receiver_dir(rec_dir) if (rec_dir / "result.json").is_file() else {}
+        hdr_layer = mac_sum.get("mac_header_layer") or {}
+        rec_layer = mac_sum.get("mac_record_layer") or {}
+        append_event(
+            out_dir,
+            "mac",
+            f"L4->L5 解扰与 MAC 校验完成：MAC 头 CRC-24 {hdr_layer.get('mac_headers_crc24_passed', 0)}/{hdr_layer.get('mac_headers_candidates', 0)} 通过",
+        )
         write_artifacts(out_dir, _collect_artifacts(out_dir))
         write_summary(
             out_dir,
@@ -83,9 +93,23 @@ def _stage_receive(manifest: Dict[str, Any], out_dir: Path) -> int:
                 "declared_words": counts.get("declared"),
                 "decoded_words": counts.get("decoded"),
                 "unresolved_words": counts.get("unresolved"),
+                "mac_headers_crc24_passed": hdr_layer.get("mac_headers_crc24_passed"),
+                "mac_headers_candidates": hdr_layer.get("mac_headers_candidates"),
+                "records_complete": rec_layer.get("records_complete"),
+                "records_with_codeword_gaps": rec_layer.get("records_with_codeword_gaps"),
+                "records_declared": rec_layer.get("records_declared"),
             },
-            message=f"频域归档接收完成：{counts.get('decoded', 0)}/{counts.get('declared', 0)} 字译码通过",
-            protocol_data={"receiver_counts": counts},
+            message=(
+                f"频域归档接收完成：{counts.get('decoded', 0)}/{counts.get('declared', 0)} 字译码通过，"
+                f"MAC 头 CRC-24 {hdr_layer.get('mac_headers_crc24_passed', 0)}/{hdr_layer.get('mac_headers_candidates', 0)} 通过"
+            ),
+            protocol_data={
+                "receiver_counts": counts,
+                "mac_summary": {
+                    k: mac_sum.get(k)
+                    for k in ("ldpc_layer", "mac_header_layer", "mac_record_layer", "cross_frame_rlc_candidates")
+                },
+            },
         )
         return 0
 
@@ -135,6 +159,15 @@ def _stage_receive(manifest: Dict[str, Any], out_dir: Path) -> int:
     result = read_json_optional(rec_dir / "result.json", {})
     counts = result.get("counts") or {}
     frames = result.get("frames") or []
+    from receiver_v1.mac_layer import process_receiver_dir
+    mac_sum = process_receiver_dir(rec_dir) if (rec_dir / "result.json").is_file() else {}
+    hdr_layer = mac_sum.get("mac_header_layer") or {}
+    rec_layer = mac_sum.get("mac_record_layer") or {}
+    append_event(
+        out_dir,
+        "mac",
+        f"L4->L5 解扰与 MAC 校验完成：MAC 头 CRC-24 {hdr_layer.get('mac_headers_crc24_passed', 0)}/{hdr_layer.get('mac_headers_candidates', 0)} 通过",
+    )
     write_artifacts(out_dir, _collect_artifacts(out_dir))
     write_summary(
         out_dir,
@@ -150,12 +183,24 @@ def _stage_receive(manifest: Dict[str, Any], out_dir: Path) -> int:
             "attempted_words": counts.get("attempted"),
             "decoded_words": counts.get("decoded"),
             "unresolved_words": counts.get("unresolved"),
+            "mac_headers_crc24_passed": hdr_layer.get("mac_headers_crc24_passed"),
+            "mac_headers_candidates": hdr_layer.get("mac_headers_candidates"),
+            "records_complete": rec_layer.get("records_complete"),
+            "records_with_codeword_gaps": rec_layer.get("records_with_codeword_gaps"),
+            "records_declared": rec_layer.get("records_declared"),
         },
-        message=f"Starlink 时域接收完成：{len(frames)} 帧，{counts.get('decoded', 0)}/{counts.get('declared', 0)} 字译码通过",
+        message=(
+            f"Starlink 时域接收完成：{len(frames)} 帧，{counts.get('decoded', 0)}/{counts.get('declared', 0)} 字译码通过，"
+            f"MAC 头 CRC-24 {hdr_layer.get('mac_headers_crc24_passed', 0)}/{hdr_layer.get('mac_headers_candidates', 0)} 通过"
+        ),
         protocol_data={
             "receiver_counts": counts,
             "coverage": result.get("coverage") or {},
             "frame_ids": [f.get("frame_id") for f in frames],
+            "mac_summary": {
+                k: mac_sum.get(k)
+                for k in ("ldpc_layer", "mac_header_layer", "mac_record_layer", "cross_frame_rlc_candidates")
+            },
         },
     )
     return 0

@@ -439,7 +439,9 @@ def make_handler(svc: PlatformService):
                         tname = unquote(parts[6])
                         blind = (os.environ.get("SIGNAL_BLIND_MODE") == "1") or bool(body.get("blind_mode"))
                         args = body.get("arguments") if isinstance(body.get("arguments"), dict) else {}
-                        res = svc.protocols.call_interactive_tool(pid, tname, args, blind_mode=blind)
+                        res = svc.protocols.call_interactive_tool(
+                            pid, tname, args, blind_mode=blind, db_path=svc.store.db_path
+                        )
                         self._send_json(res)
                         return
 

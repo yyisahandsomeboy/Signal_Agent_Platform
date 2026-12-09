@@ -137,13 +137,21 @@ class ProtocolRegistry:
             return None
         return self._substitute_cmd(spec, list(template))
 
-    def _invoke_rpc(self, spec: ProtocolSpec, request: Dict[str, Any], timeout_seconds: int = 15) -> Dict[str, Any]:
+    def _invoke_rpc(
+        self,
+        spec: ProtocolSpec,
+        request: Dict[str, Any],
+        timeout_seconds: int = 15,
+        extra_env: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
         cmd = self.resolve_interactive_command(spec)
         if not cmd:
             raise ProtocolToolError(f"Protocol '{spec.id}' does not declare interactive_tools")
         env = dict(os.environ)
         env["SIGNAL_PLATFORM_ROOT"] = str(PLATFORM_ROOT)
         env["SIGNAL_PLATFORM_RUNTIME"] = str(RUNTIME_DIR)
+        if extra_env:
+            env.update(extra_env)
         payload = json.dumps(request, ensure_ascii=False, allow_nan=False) + "\n"
         try:
             proc = subprocess.run(
@@ -221,6 +229,7 @@ class ProtocolRegistry:
         *,
         blind_mode: bool = False,
         timeout_seconds: int = 120,
+        db_path: Optional[Path] = None,
     ) -> Dict[str, Any]:
         spec = self.get(protocol_id)
         if not self.resolve_interactive_command(spec):
@@ -232,6 +241,7 @@ class ProtocolRegistry:
                 f"Interactive tool '{protocol_id}__{tool_name}' is blocked in blind mode"
             )
 
+        extra_env = {"SIGNAL_PLATFORM_DB": str(Path(db_path).resolve())} if db_path else None
         resp = self._invoke_rpc(
             spec,
             {
@@ -242,6 +252,7 @@ class ProtocolRegistry:
                 "runtime_dir": str(RUNTIME_DIR),
             },
             timeout_seconds=timeout_seconds,
+            extra_env=extra_env,
         )
         if not isinstance(resp, dict):
             raise ProtocolToolError("Malformed response from interactive tool RPC")

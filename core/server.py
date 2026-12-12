@@ -7,6 +7,7 @@ Contains ZERO protocol-specific identifiers.
 """
 
 import argparse
+import logging
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -17,11 +18,14 @@ from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .contracts import read_artifacts, read_events, read_json_optional
-from .paths import DATA_DIR, PLATFORM_ROOT, RUNS_DIR, UPSTREAM_DIR
+from .paths import PLATFORM_ROOT, RUNS_DIR
+from .routing import choose_pack, validate_input, comparison_issues
+from .investigation import Investigation, ensure_exploration
+from .code_catalog import query_catalog
 from .registry import ProtocolNotFound, ProtocolRegistry, ProtocolToolError
 from .knowledge import search_knowledge
 from .sandbox import run_sandbox_python
-from .storage import IdempotencyConflict, PlatformStore
+from .storage import IdempotencyConflict, PlatformStore, RunStateConflict, sha256_file
 from sources.registry import SourceRegistry
 
 
@@ -35,44 +39,31 @@ class PlatformService:
         self.store = store or PlatformStore()
         self.protocols = protocols or ProtocolRegistry()
         self.sources = sources or SourceRegistry()
+        self.investigation = Investigation(self)
         from .worker import PlatformWorker
         import threading
         self.worker = PlatformWorker(self.store, self.protocols)
-        threading.Thread(target=self._bootstrap_known_local_captures, daemon=True, name="capture-bootstrap").start()
+        if store is None:
+            threading.Thread(target=self._bootstrap_known_local_captures, daemon=True, name="capture-bootstrap").start()
 
     def _bootstrap_known_local_captures(self) -> None:
-        """Auto-discover local captures asynchronously without blocking port bind or re-hashing registered files."""
-        known_by_path = {
-            (c["path"], int(c["size"])) for c in self.store.list_captures(limit=500)
-        }
-        candidates = [
-            (DATA_DIR / "captures", "*/*.csv", None, "csv-iq"),
-            (DATA_DIR / "captures", "*.csv", None, "csv-iq"),
-            (UPSTREAM_DIR / "data" / "raw", "*/*.bin", 250_000_000.0, "ci16le"),
-            (DATA_DIR / "archives", "*/*.mat", None, "mat-grid"),
-        ]
-        for base, pattern, default_fs, default_fmt in candidates:
-            if not base.exists():
+        """Only associate bundled metadata with the exact provisioned captures."""
+        catalog = PLATFORM_ROOT / "sources" / "builtin_captures.json"
+        known = {(c["path"], c["sha256"]) for c in self.store.list_captures(limit=500)}
+        for item in read_json_optional(catalog, []):
+            path = (PLATFORM_ROOT / item["path"]).resolve()
+            if (str(path), item["sha256"]) in known or not path.is_file():
                 continue
-            for path in sorted(base.glob(pattern))[:8]:
-                if not path.is_file():
+            try:
+                if sha256_file(path) != item["sha256"]:
+                    logging.warning("Skipping changed capture %s", path.name)
                     continue
-                resolved = path.resolve()
-                if (str(resolved), resolved.stat().st_size) in known_by_path:
-                    continue
-                fs = default_fs
-                if path.suffix.lower() == ".csv" and resolved.stat().st_size == 311_026_556:
-                    fs = 480_000_000.0
-                try:
-                    self.sources.offline.register_file(
-                        self.store,
-                        path=str(resolved),
-                        label=path.stem,
-                        sample_rate_hz=fs,
-                        fmt=default_fmt,
-                    )
-                except Exception:
-                    pass
+                self.sources.offline.register_file(
+                    self.store, path=str(path), label=path.stem, fmt=item["format"],
+                    input_level=item["input_level"], sample_rate_hz=item.get("sample_rate_hz"),
+                )
+            except (OSError, ValueError) as exc:
+                logging.warning("Capture registration failed for %s: %s", path.name, exc)
 
     def _safe_artifact_path(self, run_id: str, rel_path: str) -> Path:
         if not rel_path or rel_path.startswith("/") or "\\" in rel_path:
@@ -83,9 +74,13 @@ class PlatformService:
         # Block access to private judge or state internals
         if any(p in ("judge", "state", "private-policy.json") for p in parts):
             raise PermissionError("Artifact path is restricted")
+        if not self.store.get_run(run_id):
+            raise KeyError("Unknown run")
         run_dir = (RUNS_DIR / run_id).resolve()
+        if not any(item.get("path") == rel_path for item in read_artifacts(run_dir)):
+            raise PermissionError("Only published artifacts may be downloaded")
         target = (run_dir / rel_path).resolve()
-        if not str(target).startswith(str(run_dir)) or not target.is_file():
+        if not target.is_relative_to(run_dir) or not target.is_file():
             raise FileNotFoundError(f"Artifact not found: {rel_path}")
         return target
 
@@ -95,6 +90,11 @@ class PlatformService:
             raise KeyError(f"Unknown run_id: {run_id}")
         cap = self.store.get_capture(run["capture_id"])
         run_dir = RUNS_DIR / run_id
+        manifest = read_json_optional(run_dir / "manifest.json", {})
+        if manifest.get("run_id") == run_id:
+            cap = manifest.get("capture") or cap
+            run["protocol_version"] = manifest.get("protocol_version")
+            run["route_source"] = manifest.get("route_source")
         summary = read_json_optional(run_dir / "summary.json", run.get("summary") or {})
         disk_events = read_events(run_dir, limit=200)
         db_events = self.store.get_run_events(run_id, limit=100)
@@ -160,16 +160,18 @@ class PlatformService:
             }
 
         denom_keys = ("frames", "accepted_frames", "declared_words", "total_samples", "inspected_samples")
+        issues = comparison_issues(da, db)
+        base_resp["comparison_issues"] = issues
         denom_diffs = []
         for k in denom_keys:
-            if k in ma and k in mb and ma[k] is not None and mb[k] is not None and ma[k] != mb[k]:
-                denom_diffs.append({"metric": k, "run_a": ma[k], "run_b": mb[k]})
+            if ma.get(k) != mb.get(k):
+                denom_diffs.append({"metric": k, "run_a": ma.get(k), "run_b": mb.get(k)})
 
-        if _norm_scope(scope_a) != _norm_scope(scope_b) or denom_diffs:
+        if _norm_scope(scope_a) != _norm_scope(scope_b) or denom_diffs or issues:
             base_resp["comparability"] = "SCOPE_OR_DENOMINATOR_MISMATCH"
             base_resp["causal_attribution_allowed"] = False
             base_resp["denominator_mismatches"] = denom_diffs
-            base_resp["reason"] = "两次运行的覆盖范围（scope）或样本分母不一致，不可直接做因果归因。"
+            base_resp["reason"] = "采样解释、覆盖、版本或统计分母不一致，或缺少可比证据。"
             return base_resp
 
         # Comparable: compute deltas for all shared numeric metrics
@@ -296,6 +298,11 @@ def make_handler(svc: PlatformService):
                     if sub is None:
                         self._send_json(svc.run_detail(rid))
                         return
+                    if sub == "investigation":
+                        if q1("blind_mode") == "1":
+                            raise PermissionError("Unavailable in blind mode")
+                        self._send_json(svc.investigation.read(rid))
+                        return
                     if sub == "report":
                         self._send_json(svc.run_detail(rid))
                         return
@@ -382,16 +389,17 @@ def make_handler(svc: PlatformService):
                     cap = svc.store.get_capture(cid)
                     if not cap:
                         raise KeyError(f"Unknown capture_id: {cid}")
-                    protocol = str(body.get("protocol") or cap.get("protocol_hint") or svc.protocols.default_protocol_id() or "")
-                    svc.protocols.get(protocol)  # validate existence
+                    spec, route_source = choose_pack(svc.protocols, cap, body.get("protocol"))
                     options = dict(body.get("options") or {})
                     for k in ("sample_rate_hz", "format", "budget_seconds", "enable_research", "skip_research", "skip_judge", "limit", "workers"):
                         if k in body and body[k] is not None:
                             options[k] = body[k]
+                    options["route_source"] = route_source
+                    validate_input(spec, cap, options)
                     run = svc.store.create_run(
                         capture_id=cid,
-                        protocol=protocol,
-                        mode=str(body.get("mode") or "standard"),
+                        protocol=spec.id,
+                        mode=str(body.get("mode") or spec.default_mode),
                         options=options,
                         request_key=body.get("request_key"),
                         parent_run_id=body.get("parent_run_id"),
@@ -413,16 +421,32 @@ def make_handler(svc: PlatformService):
                     run = svc.store.get_run(rid)
                     if not run:
                         raise KeyError(f"Unknown run_id: {rid}")
+                    if op == "investigation":
+                        if body.get("blind_mode"):
+                            raise PermissionError("Unavailable in blind mode")
+                        self._send_json(svc.investigation.append(rid, body))
+                        return
                     if op == "cancel":
-                        updated = svc.store.transition(rid, state="cancelled", stage="cancelled", message="已请求取消")
+                        if run["state"] not in {"queued", "running", "paused", "needs_input", "cancelled"}:
+                            raise ValueError("Finished runs cannot be cancelled")
+                        updated = svc.store.transition(
+                            rid, state="cancelled", stage="cancelled", message="已请求取消",
+                            expected_states=("queued", "running", "paused", "needs_input", "cancelled"),
+                        )
                         self._send_json({"run": updated})
                         return
                     if op == "resume":
+                        if run["state"] not in {"paused", "needs_input", "failed", "cancelled"}:
+                            raise ValueError("This run is not resumable")
                         opts = dict(run["options"] or {})
                         for k in ("sample_rate_hz", "format", "budget_seconds"):
                             if k in body and body[k] is not None:
                                 opts[k] = body[k]
-                        updated = svc.store.transition(rid, state="queued", stage="queued", message="已补充参数并重新入队", error=None, options=opts)
+                        validate_input(svc.protocols.get(run["protocol"]), svc.store.get_capture(run["capture_id"]), opts)
+                        updated = svc.store.transition(
+                            rid, state="queued", stage="queued", message="已补充参数并重新入队", options=opts,
+                            expected_states=("paused", "needs_input", "failed", "cancelled"),
+                        )
                         if body.get("sync"):
                             updated = svc.worker.execute_run(rid)
                         else:
@@ -430,7 +454,13 @@ def make_handler(svc: PlatformService):
                         self._send_json({"run": updated})
                         return
 
-                # --- Isolated Python sandbox execution (for interactive DSH exploration) ---
+                if path == "/api/v2/catalog/query":
+                    ensure_exploration()
+                    if body.get("blind_mode"):
+                        raise PermissionError("Catalogue unavailable in blind mode")
+                    self._send_json(query_catalog(body))
+                    return
+
                 # --- Dynamic protocol interactive tool invocation ---
                 if path.startswith("/api/v2/protocols/") and "/tools/" in path:
                     parts = path.split("/")
@@ -469,6 +499,13 @@ def make_handler(svc: PlatformService):
                         raise PermissionError("Sandbox execution is disabled in blind mode")
                     data_dir = None
                     run_id_arg = str(body["run_id"]) if body.get("run_id") else None
+                    if run_id_arg:
+                        bound = svc.store.get_run(run_id_arg)
+                        if not bound:
+                            raise KeyError("Unknown sandbox run")
+                        ensure_exploration(bound)
+                        if body.get("capture_id") and bound["capture_id"] != body["capture_id"]:
+                            raise ValueError("Sandbox capture does not match run")
                     if body.get("capture_id"):
                         cap = svc.store.get_capture(str(body["capture_id"]))
                         if cap:
@@ -487,7 +524,7 @@ def make_handler(svc: PlatformService):
                     return
 
                 self._send_json({"error": f"Not found: {path}"}, status=404)
-            except IdempotencyConflict as exc:
+            except (IdempotencyConflict, RunStateConflict) as exc:
                 self._send_json({"error": str(exc)}, status=409)
             except (KeyError, ProtocolNotFound, FileNotFoundError) as exc:
                 self._send_json({"error": str(exc)}, status=404)
@@ -509,6 +546,7 @@ def main() -> None:
 
     svc = PlatformService()
     server = ThreadingHTTPServer((args.host, args.port), make_handler(svc))
+    svc.worker.recover_pending()
     print(f"Signal_Agent_Platform listening on http://{args.host}:{args.port} (root={PLATFORM_ROOT})", flush=True)
     try:
         server.serve_forever()

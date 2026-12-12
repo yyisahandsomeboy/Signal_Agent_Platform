@@ -1,0 +1,22 @@
+[
+  {
+    "path": "data/captures/xidian/Starlink_Downlink_IQ.csv",
+    "sha256": "797e13e5788f1a54269cc77a8232e259b61933e4bef4d89cd08854c80649f115",
+    "sample_rate_hz": 480000000,
+    "format": "csv-iq",
+    "input_level": "raw_iq"
+  },
+  {
+    "path": "upstream/data/raw/exemplar250-257/exemplar250-257.bin",
+    "sha256": "c69e82022d45173cdcaf1a5fdc8a2b864e2d61e85ae819af54b16002044adae3",
+    "sample_rate_hz": 250000000,
+    "format": "ci16le",
+    "input_level": "raw_iq"
+  },
+  {
+    "path": "data/archives/ut/decodedExemplarFrames_20251019T2214.mat",
+    "sha256": "86ca4b20970e79d4ab5b6612262b1dc0a1335f4e6e54bf8b381aedcc6054c77b",
+    "format": "mat-grid",
+    "input_level": "observed_frequency_grid"
+  }
+]

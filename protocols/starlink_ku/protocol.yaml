@@ -1,7 +1,7 @@
 id: starlink_ku
 name: Starlink Ku 下行物理层
-version: "1.0"
-description: 面向 Starlink Ku 波段下行的完整物理层分析包：时域 250/480 MS/s 同步与两轮 CFO/SFO、UT 频域归档三遍译码、未知 MCS 自主构造/迁移与独立裁判验证。
+version: "1.1"
+description: 面向 Starlink Ku 波段下行的完整物理层分析包：时域 250/480 MS/s 同步与两轮 CFO/SFO、UT 频域归档首遍分片译码、未知 MCS 自主构造/迁移与独立裁判验证。
 default_mode: standard
 supported_input_levels:
   - raw_iq
@@ -14,7 +14,6 @@ supported_formats:
   - cf32be
   - mat-grid
 capabilities:
-  - format_probe
   - raw_iq_receiver
   - frequency_grid_archive
   - unknown_mcs_research
@@ -25,7 +24,8 @@ commands:
   research: ["{python}", "{pack_dir}/adapter.py", "--stage", "research"]
   judge: ["{python}", "{pack_dir}/adapter.py", "--stage", "judge"]
 metadata:
-  is_default: true
+  is_default: false
+  default_for_input_levels: ["observed_frequency_grid"]
   protocol_family: starlink_ku_downlink
   delivery_boundary: pre_descramble_ldpc_info_bits
 interactive_tools:

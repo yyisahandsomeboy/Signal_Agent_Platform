@@ -8,10 +8,11 @@ Supports optional CLI JSON-RPC `interactive_tools` discovery and blind-mode gati
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 from typing import Any, Dict, List, Optional
 
-from .contracts import ProtocolSpec, parse_simple_yaml
+from .contracts import ProtocolSpec, STAGES, parse_simple_yaml
 from .paths import PLATFORM_ROOT, PROTOCOLS_DIR, RUNTIME_DIR, scientific_python
 
 
@@ -31,9 +32,10 @@ class ProtocolRegistry:
         self.reload()
 
     def reload(self) -> None:
-        self._specs.clear()
-        self._tool_cache.clear()
+        specs: Dict[str, ProtocolSpec] = {}
         if not self.protocols_dir.is_dir():
+            self._specs = {}
+            self._tool_cache.clear()
             return
         for child in sorted(self.protocols_dir.iterdir()):
             if not child.is_dir() or child.name.startswith(("_", ".")):
@@ -45,14 +47,22 @@ class ProtocolRegistry:
                 continue
             raw = parse_simple_yaml(manifest.read_text(encoding="utf-8"))
             pid = str(raw.get("id") or child.name)
+            if pid in specs:
+                raise ValueError(f"Duplicate protocol ID: {pid}")
             commands: Dict[str, List[str]] = {}
-            raw_cmds = raw.get("commands") or {}
-            if isinstance(raw_cmds, dict):
-                for stage, cmd in raw_cmds.items():
-                    if isinstance(cmd, list):
-                        commands[str(stage)] = [str(x) for x in cmd]
-                    elif isinstance(cmd, str) and cmd.strip():
-                        commands[str(stage)] = cmd.strip().split()
+            raw_cmds = raw.get("commands")
+            if not isinstance(raw_cmds, dict) or "receive" not in raw_cmds:
+                raise ValueError(f"{pid}: commands.receive is required")
+            for stage, cmd in raw_cmds.items():
+                if stage not in STAGES:
+                    raise ValueError(f"{pid}: unsupported stage {stage}")
+                if isinstance(cmd, str):
+                    cmd = shlex.split(cmd)
+                if not isinstance(cmd, list) or not cmd or not all(
+                    isinstance(token, str) and token.strip() for token in cmd
+                ):
+                    raise ValueError(f"{pid}: invalid command for {stage}")
+                commands[stage] = cmd
             interactive_tools: Dict[str, Any] = {}
             raw_it = raw.get("interactive_tools")
             if isinstance(raw_it, dict):
@@ -91,7 +101,13 @@ class ProtocolRegistry:
                 capabilities=[str(x) for x in (raw.get("capabilities") or [])],
                 metadata=dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), dict) else {},
             )
-            self._specs[pid] = spec
+            specs[pid] = spec
+
+        defaults = [s.id for s in specs.values() if s.metadata.get("is_default") is True]
+        if len(defaults) > 1:
+            raise ValueError(f"Conflicting default protocol IDs: {defaults}")
+        self._specs = specs
+        self._tool_cache.clear()
 
     def list_protocols(self) -> List[Dict]:
         return [spec.to_public_dict() for spec in self._specs.values()]
@@ -106,9 +122,9 @@ class ProtocolRegistry:
 
     def default_protocol_id(self) -> Optional[str]:
         for spec in self._specs.values():
-            if spec.metadata.get("is_default"):
+            if spec.metadata.get("is_default") is True:
                 return spec.id
-        return next(iter(self._specs), None)
+        return None
 
     def _substitute_cmd(self, spec: ProtocolSpec, template: List[str]) -> List[str]:
         subst = {

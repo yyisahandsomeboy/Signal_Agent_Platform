@@ -7,15 +7,17 @@ written inside each run directory:
   3. artifacts.json - Manifest of downloadable plots, binaries, tables, and reports
 """
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 
 CONTRACT_VERSION = "1.0"
+STAGES = ("receive", "research", "judge")
 
 
 def utc_now() -> str:
@@ -24,9 +26,15 @@ def utc_now() -> str:
 
 def atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
-    os.replace(tmp, path)
+    text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
+    fh = tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False)
+    tmp = Path(fh.name)
+    try:
+        with fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def read_json_optional(path: Path, default: Any = None) -> Any:
@@ -76,7 +84,7 @@ def parse_simple_yaml(text: str) -> Dict[str, Any]:
     stack: List[tuple[int, Any]] = [(-1, root)]
     lines = text.splitlines()
 
-    for raw in lines:
+    for idx, raw in enumerate(lines):
         if not raw.strip() or raw.lstrip().startswith("#"):
             continue
         indent = len(raw) - len(raw.lstrip(" "))
@@ -103,7 +111,6 @@ def parse_simple_yaml(text: str) -> Dict[str, Any]:
         if rest == "":
             # Peek next non-empty line to decide list vs dict
             next_is_list = False
-            idx = lines.index(raw)
             for nxt in lines[idx + 1 :]:
                 ns = nxt.strip()
                 if not ns or ns.startswith("#"):
@@ -222,3 +229,53 @@ def write_artifacts(run_dir: Path, items: List[Dict[str, Any]]) -> Dict[str, Any
 def read_artifacts(run_dir: Path) -> List[Dict[str, Any]]:
     doc = read_json_optional(run_dir / "artifacts.json", {})
     return list(doc.get("artifacts") or []) if isinstance(doc, dict) else []
+
+
+def validate_stage_result(run_dir: Path, manifest: dict, exit_code: int) -> dict:
+    """Reject missing, stale or unowned output before it can become a completed run."""
+    for filename in ("summary.json", "artifacts.json"):
+        if (run_dir / filename).is_symlink():
+            raise ValueError(f"Run descriptors must be local files: {filename}")
+    summary = read_json_optional(run_dir / "summary.json")
+    if not isinstance(summary, dict) or not isinstance(summary.get("metrics"), dict):
+        raise ValueError("Missing or invalid summary.json")
+    json.dumps(summary, allow_nan=False)
+    expected = {
+        "contract_version": CONTRACT_VERSION,
+        "run_id": manifest["run_id"],
+        "protocol": manifest["protocol"],
+        "input_sha256": manifest["capture"]["sha256"],
+    }
+    for field, value in expected.items():
+        if summary.get(field) != value:
+            raise ValueError(f"summary.json: mismatched {field}")
+    status = summary.get("status")
+    if exit_code == 2 and status == "needs_input":
+        return summary
+    if exit_code != 0 or status not in ("completed", "partial"):
+        raise ValueError(f"Invalid stage result: exit={exit_code}, status={status}, {summary.get('message', '')}")
+
+    doc = read_json_optional(run_dir / "artifacts.json")
+    if not isinstance(doc, dict) or doc.get("contract_version") != CONTRACT_VERSION:
+        raise ValueError("Missing or invalid artifacts.json")
+    if not isinstance(doc.get("artifacts"), list):
+        raise ValueError("artifacts.json needs an artifacts array")
+    seen = set()
+    for item in doc["artifacts"]:
+        fields = ("id", "kind", "path", "label", "mime")
+        if not isinstance(item, dict) or not all(
+            isinstance(item.get(field), str) and item[field].strip() for field in fields
+        ):
+            raise ValueError("Incomplete artifact descriptor")
+        if item["id"] in seen:
+            raise ValueError(f"Duplicate artifact ID: {item['id']}")
+        seen.add(item["id"])
+        rel = Path(item["path"])
+        target = (run_dir / rel).resolve()
+        if any(part in ("judge", "state", "private-policy.json") for part in rel.parts):
+            raise ValueError(f"Restricted artifact: {rel}")
+        if rel.is_absolute() or ".." in rel.parts or not target.is_relative_to(run_dir.resolve()):
+            raise ValueError(f"Artifact outside this run: {rel}")
+        if not target.is_file():
+            raise ValueError(f"Missing artifact: {rel}")
+    return summary

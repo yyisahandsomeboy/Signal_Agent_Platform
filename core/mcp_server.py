@@ -42,7 +42,7 @@ def _tool(name: str, description: str, properties: Dict[str, Any], required: Lis
     }
 
 
-def build_tools(allow_sandbox: bool = True) -> List[Dict[str, Any]]:
+def build_tools(allow_sandbox: bool = True, *, allow_exploration: bool = True) -> List[Dict[str, Any]]:
     tools = [
         _tool("list_protocols", "列出当前平台已安装的全部协议积木包及其支持的输入层级与阶段。", {}),
         _tool("get_protocol_skill", "读取指定协议包的领域分析规范与口径说明 (SKILL.md)。", {"protocol": ID_SCHEMA}, ["protocol"]),
@@ -63,6 +63,7 @@ def build_tools(allow_sandbox: bool = True) -> List[Dict[str, Any]]:
             "sample_rate_hz": {"type": "number", "exclusiveMinimum": 0},
             "format": {"type": "string", "maxLength": 32},
             "protocol_hint": ID_SCHEMA,
+            "input_level": ID_SCHEMA,
         }, ["path"]),
         _tool("start_run", "对指定采集发起分析作业。可指定 protocol、parent_run_id 与 scope 进行检查点局部增量重跑，支持幂等 request_key。", {
             "capture_id": ID_SCHEMA,
@@ -71,6 +72,7 @@ def build_tools(allow_sandbox: bool = True) -> List[Dict[str, Any]]:
             "parent_run_id": ID_SCHEMA,
             "scope": {"type": "object"},
             "options": {"type": "object"},
+            "mode": {"type": "string", "enum": ["standard", "explore"]},
             "sample_rate_hz": {"type": "number", "exclusiveMinimum": 0},
             "format": {"type": "string", "maxLength": 32},
             "budget_seconds": {"type": "integer", "minimum": 1},
@@ -116,6 +118,23 @@ def build_tools(allow_sandbox: bool = True) -> List[Dict[str, Any]]:
             "frame": {"type": "string", "maxLength": 80},
         }, ["run_id"]),
     ]
+    if allow_exploration:
+        tools.extend([
+            _tool("read_investigation", "读取本次运行的观测、假设、反例和待查问题；revision 用于下一次提交。", {
+                "run_id": ID_SCHEMA,
+            }, ["run_id"]),
+            _tool("record_investigation", "逐条记录假设、问题或实验。实验、支持、反驳和回答必须引用实测 metric 或 artifact_id（取 list_artifacts 的 id，区别于文件路径）；target_id 指向原假设或问题。", {
+                "run_id": ID_SCHEMA, "expected_revision": {"type": "integer", "minimum": 0},
+                "request_key": ID_SCHEMA, "statement": {"type": "string", "maxLength": 1200},
+                "action": {"type": "string", "enum": ["propose", "experiment", "support", "refute", "question", "resolve"]},
+                "target_id": ID_SCHEMA, "metric": ID_SCHEMA, "artifact_id": ID_SCHEMA,
+                "evidence_run_id": ID_SCHEMA,
+            }, ["run_id", "expected_revision", "request_key", "statement", "action"]),
+            _tool("query_code_catalog", "按发送长度查询编码候选和来源，候选需另用观测验证。", {
+                "n": {"type": "integer", "minimum": 1}, "k": {"type": "integer", "minimum": 1},
+                "family": ID_SCHEMA,
+            }, ["n"]),
+        ])
     if allow_sandbox:
         tools.append(_tool(
             "run_sandbox_python",
@@ -185,7 +204,7 @@ class PlatformMcpBridge:
         self.blind_mode = (os.environ.get("SIGNAL_BLIND_MODE") == "1") if blind_mode is None else bool(blind_mode)
         self.allow_sandbox = bool(allow_sandbox) and (not self.blind_mode)
         self.http = build_opener(ProxyHandler({}), _NoRedirects())
-        self.base_tools = build_tools(allow_sandbox=self.allow_sandbox)
+        self.base_tools = build_tools(allow_sandbox=self.allow_sandbox, allow_exploration=not self.blind_mode)
         self.tools: List[Dict[str, Any]] = list(self.base_tools)
         self.tool_map: Dict[str, Dict[str, Any]] = {t["name"]: t for t in self.tools}
         self.protocol_tools: Dict[str, Dict[str, Any]] = {}
@@ -319,6 +338,18 @@ class PlatformMcpBridge:
             return _safe_values(self._request("/api/v2/captures", args))
         if name in ("start_run", "iq_start"):
             return _safe_values(self._request("/api/v2/runs", args))
+        if name == "query_code_catalog":
+            return _safe_values(self._request("/api/v2/catalog/query", args))
+        if name in ("read_investigation", "record_investigation"):
+            rid = quote(args["run_id"], safe="")
+            payload = None
+            if name == "record_investigation":
+                payload = {k: v for k, v in args.items() if k != "run_id"}
+            state = self._request(f"/api/v2/runs/{rid}/investigation", payload)
+            if "history" in state:
+                state["history"] = state["history"][-12:]
+                state["experiments"] = state["experiments"][-12:]
+            return _safe_values(state)
         if name == "compare_runs":
             return _safe_values(self._request("/api/v2/runs/compare", args))
         if name in ("list_runs", "iq_runs"):

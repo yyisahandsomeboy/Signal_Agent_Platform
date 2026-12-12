@@ -1,6 +1,6 @@
 id: generic_iq
 name: 通用未知 IQ 初探
-version: "1.0"
+version: "1.1"
 description: 不依赖任何协议先验的通用物理层初探包：输入质检、基带 PSD、占用带宽、时域突发包络与循环自相关周期探测。
 default_mode: explore
 supported_input_levels:
@@ -12,6 +12,7 @@ supported_formats:
   - cf32be
   - csv-iq
 capabilities:
+  - full_capture_energy_scan
   - psd_estimation
   - occupied_bandwidth
   - time_envelope
@@ -21,5 +22,5 @@ skill: SKILL.md
 commands:
   receive: ["{python}", "{pack_dir}/inspect_runner.py"]
 metadata:
-  is_default: false
+  is_default: true
   protocol_family: agnostic

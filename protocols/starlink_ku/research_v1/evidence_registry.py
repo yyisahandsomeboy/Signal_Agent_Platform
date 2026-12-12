@@ -3,7 +3,8 @@ import hashlib,json,os,sqlite3,struct,time
 from pathlib import Path
 
 ROOT=Path(__import__("os").environ.get("SIGNAL_PLATFORM_ROOT", str(Path(__file__).resolve().parents[3])))
-DEFAULT=ROOT/'runtime/judge_v1/research-evidence.sqlite3'
+RUNTIME = Path(os.environ.get('SIGNAL_PLATFORM_RUNTIME', str(ROOT / 'runtime'))).resolve()
+DEFAULT = RUNTIME / 'judge_v1/research-evidence.sqlite3'
 class NoFreshHoldout(ValueError):pass
 def canonical(x):return json.dumps(x,sort_keys=True,separators=(',',':'),ensure_ascii=False)
 def valid_hash(h):return isinstance(h,str) and len(h)==64 and all(c in '0123456789abcdef' for c in h)

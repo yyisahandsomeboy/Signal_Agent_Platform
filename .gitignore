@@ -52,3 +52,18 @@ Thumbs.db
 .idea/
 *.swp
 *.tmp
+
+# Local credentials, DSH state and untracked recordings
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.credentials.yaml
+credentials.json
+auth.json
+*.npy
+*.iq
+*.cf32le
+*.ci16le
+*.sigmf-meta

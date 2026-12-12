@@ -10,4 +10,5 @@ PORT="${SIGNAL_PLATFORM_PORT:-18765}"
 
 cd "$PLATFORM_ROOT"
 export SIGNAL_PLATFORM_ROOT="$PLATFORM_ROOT"
+export SIGNAL_LDPC_CATALOG="${SIGNAL_LDPC_CATALOG:-$PLATFORM_ROOT/../Starlink_PHY_Analysis_Agent/broadband_ldpc/ldpc_catalog.py}"
 exec "$PY" -B -u -m core.server --host 127.0.0.1 --port "$PORT"

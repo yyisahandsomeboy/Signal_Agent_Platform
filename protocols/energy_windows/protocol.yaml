@@ -1,0 +1,22 @@
+id: energy_windows
+name: 通用 IQ 活动窗口
+version: "1.0"
+description: 全程扫描原始 IQ，按原始复样点坐标输出相对背景能量升高的候选区间。
+default_mode: explore
+supported_input_levels:
+  - raw_iq
+supported_formats:
+  - ci16le
+  - cf32le
+  - ci16be
+  - cf32be
+  - csv-iq
+capabilities:
+  - full_capture_energy_scan
+  - burst_detection
+skill: SKILL.md
+commands:
+  receive: ["{python}", "{pack_dir}/receive.py"]
+metadata:
+  is_default: false
+  protocol_family: agnostic

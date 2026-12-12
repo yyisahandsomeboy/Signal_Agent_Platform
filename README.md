@@ -3,15 +3,39 @@
 > **仓库位置**：`gpu4090:/home/yeah/Industry_sponsored_project/Signal_Agent_Platform`  
 > **黄金基线（零改动保留）**：`gpu4090:/home/yeah/Industry_sponsored_project/Starlink_Signal_Processing`（原 `8765` / `13080` 服务不受任何影响）  
 > **平台默认端口**：`127.0.0.1:18765`（核心交互入口为 DeepSeek Harness 对话框 `tui` / `headless` / `web`）  
-> **Git 基线标签**：`v0.1.0-decoupled`（严格 `.gitignore`，仅追踪纯源码、配置与文档，总仓库体积 < 500 KiB）
+> **当前交接入口**　[多体制开发规格](docs/SPEC-MULTISIGNAL.md) · [实验报告、运行号与复现步骤](docs/MULTISIGNAL-EXPERIMENTS.md) · [新增协议包指南](docs/PROTOCOL_PACK_GUIDE.md)
+>
+> 陌生时域录波默认进入 `generic_iq`。指定 `starlink_ku` 才会在无协议提示的原始 IQ 上启动星链接收。独立包 `energy_windows` 复用同一分块扫描器。通过 DSH 可以基于某次运行建立假设、引用实测工件、保存反例并恢复研究状态。
+
+---
+
+## 克隆后先跑通用 IQ 测试
+
+在 Linux 或 WSL 的新目录下执行以下命令。这里用 Python 3.12，基础测试只依赖 NumPy，无需接入 DSH、模型账号或真实采集。
+
+```bash
+git clone https://github.com/yyisahandsomeboy/Signal_Agent_Platform.git
+cd Signal_Agent_Platform
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install numpy
+python -B scripts/check_decoupling.py
+python -B -m unittest discover -s tests -p 'test_energy_windows.py' -v
+```
+
+两项检查均应输出 `OK`。测试会合成 262144 点的 IQ 录波，检查 `generic_iq` 和 `energy_windows` 能否分别找出位于后半段的信号区间 `[180000, 190000)`。
+
+运行 `bash scripts/start_platform.sh` 启动本地 API，在另一终端执行 `curl -fsS http://127.0.0.1:18765/api/v2/health` 检查服务。接入 DeepSeek Harness 需另行配置本机 DSH，实验沙箱依赖 Linux 的 `bubblewrap`。
+
+仓库包含源代码、协议包、测试和实验说明。实采 IQ、参考数据、编译后的译码器、密钥和运行目录由各自环境单独管理。只有需要复现星链实验且能访问基线资源时，才需要按第 5.1 节链接资源。异机部署可通过 `STARLINK_BASELINE_ROOT` 指定基线目录。
 
 ---
 
 ## 一、项目定位与设计理念
 
-`Signal_Agent_Platform` 是将原有 **Starlink Ku 下行专用物理层分析 Demo** 经彻底三维解耦后形成的**通用物理层信号分析智能体平台**。它面向实验室多协议、离线/实时混合以及最终“DeepSeek Harness + 内网部署本地模型”的交付目标，解决原单体 Demo 存在的三个根本痛点：
+平台把采集登记、协议路由、分析程序和研究证据分开管理。当前实现覆盖离线采集、仿真实时快照、通用时域初探和星链物理层接收。
 
-1. **协议解耦（不止于星链）**：把星链专用的接收机（`receiver_v1`）与未知 MCS 盲研（`research_v1`）从平台调度器中剥离为**独立协议积木包** `protocols/starlink_ku/`；平台核心 `core/` 中**零星链/MCS/AR4JA 硬编码**（由 `scripts/check_decoupling.py` 自动守卫）。新增无人机等其他私有协议时，只需复制 `protocols/_template/` 按目录契约接入，**无需修改底座代码，且不限制编程语言**（Python / MATLAB / C++ / GNU Radio 均可）。
+1. **协议扩展**。每个协议包声明支持的输入、命令和可选工具。平台检查兼容性、作业身份、退出状态和产物。跨包复用计算放在 `core/signal_kit/`。
 2. **信号源解耦（离线录波与实时采集统一）**：抽象 `sources/` 信号源适配层，采用**“快通道低速遥测 + 慢通道不可变快照（Capture Snapshot）”**架构，让硬盘离线文件与未来 USRP / FPGA / ZeroMQ 实时接收机在统一的 `Capture` 资产层合流，既不阻塞高速原始 IQ 热路径，又保证每一次分析可复现、可追溯。
 3. **打通 DSH 对话式探索能力**：把外层 DeepSeek Harness 对话框从原来“只能下单查报表的薄壳”，升级为可发现协议包、读取实时源遥测与冻结快照、按协议发起分析、读取产物，并在非盲测探索态直接调用断网只读 **`bwrap` Python 沙箱**（内置 NumPy）进行假设验证的完整交互入口。
 
@@ -30,13 +54,14 @@ flowchart TB
     end
 
     subgraph CORE["维度一：通用底座 core/（0 处协议硬编码）"]
-        MCP["外层 stdio MCP 网关<br/>(core/mcp_server.py · 20 个工具)"]
+        MCP["外层 stdio MCP 网关<br/>基础工具和包提供的动态工具"]
         HTTP["回环 REST API 服务 (127.0.0.1:18765)<br/>(core/server.py · /api/v2/* + 兼容 /api/iq/*)"]
         Store["SQLite 持久化存储<br/>(core/storage.py · captures/runs/run_events)"]
         Reg["动态协议注册表<br/>(core/registry.py · 扫描 protocol.yaml)"]
         Worker["协议无关后台调度器<br/>(core/worker.py · 预算/取消/续跑/幂等)"]
         Sandbox["断网只读 bwrap Python 沙箱<br/>(core/sandbox.py · 外层探索与内层研究共用)"]
-        Lab["通用隔离研究启动器<br/>(core/lab_runner.py · Headless DSH + 白名单守卫)"]
+        Lab["星链内层研究会话<br/>research_v1/harness.py"]
+        State["研究状态与证据引用<br/>core/investigation.py"]
     end
 
     subgraph SRC["维度二：信号源接入层 sources/（数据从哪来）"]
@@ -52,7 +77,8 @@ flowchart TB
     subgraph PROTOS["维度三：协议积木包 protocols/（信号怎么解）"]
         P1["积木 #1: protocols/starlink_ku/<br/>adapter.py + receiver_v1 (MATLAB+C++) + research_v1 + judge"]
         P2["积木 #2: protocols/generic_iq/<br/>inspect_runner.py (PSD/占用带宽/包络/自相关周期)"]
-        P3["模板: protocols/_template/<br/>供无人机或其他私有协议 10 分钟接入"]
+        P3["活动区间分析<br/>protocols/energy_windows/"]
+        Kit["分块读取与全程扫描<br/>core/signal_kit/energy.py"]
     end
 
     Dialog <--> MCP <--> HTTP
@@ -63,7 +89,9 @@ flowchart TB
     Snap --> Store
     HTTP --> Worker
     Worker -->|"CLI 子进程 --manifest --out<br/>回读 summary.json / events.jsonl / artifacts.json"| P1 & P2 & P3
-    P1 -.->|"盲研阶段复用隔离沙箱范式"| Lab
+    P1 -.->|"受控盲测"| Lab
+    P2 & P3 --> Kit
+    HTTP <--> State
 ```
 
 ---
@@ -172,11 +200,12 @@ sequenceDiagram
 ├── docs/
 │   ├── ARCHITECTURE.md                # 三维解耦原则、3-JSON 契约与实时源 4 方法精简规范
 │   └── PROTOCOL_PACK_GUIDE.md         # 面向师兄/新协议开发者的 4 步积木接入指南
-├── core/                              # 【通用底座 · 10 个文件，0 处协议硬编码】
-├── sources/                           # 【信号源接入层 · 5 个文件，离线 + 实时快照合流】
+├── core/                              # 通用作业、路由、证据与公共计算
+├── sources/                           # 离线、仿真快照、按哈希识别的内置样本
 ├── protocols/                         # 【协议积木包层】
 │   ├── starlink_ku/                   #   积木 #1：Starlink Ku 下行（adapter + receiver_v1 + research_v1）
 │   ├── generic_iq/                    #   积木 #2：通用未知 IQ 初探（PSD / 占用带宽 / 自相关）
+│   ├── energy_windows/                # 活动窗口与覆盖率
 │   └── _template/                     #   新协议空模板（供无人机等私有协议复制填写）
 ├── dsh/                               # DeepSeek Harness 宿主补丁模板与更新后的总 SKILL.md
 ├── scripts/                           # 基线软链、平台启动、DSH 启动、解耦红线检查与全量回归
@@ -211,7 +240,7 @@ sequenceDiagram
 | `core/sandbox.py` | `run_sandbox_python()` | 基于 `bubblewrap (bwrap)` 的安全 Python 执行沙箱：独立网络命名空间（断网）、独立 PID、清空宿主环境变量、不暴露项目与 `$HOME` 路径、仅只读挂载选定 `/data` 目录与 `/opt/site`（提供 NumPy）、限制 CPU 与地址空间并截断输出长度。 |
 | `core/lab_runner.py` | `run_isolated_lab_session()`, `write_whitelist_guard()`, `find_dsh_binary()` | 通用隔离研究会话启动器：接收任意协议包的 `prompt + lab_mcp + allowed_tools`，动态生成 Cordis 工具白名单守卫脚本与隔离 `DSH_HOME`，以无历史会话模式拉起 Headless DSH，记录 `dispatch.jsonl` 并在退出后调用可选的独立裁判回调。 |
 | `core/server.py` | `PlatformService`, `make_handler()`, `main()` | 回环 HTTP REST 服务（默认 `127.0.0.1:18765`）：异步扫描本地已有采集（跳过已登记文件避免重复哈希 5.4 GB 归档），暴露全套 `/api/v2/*` 通用端点、受限工件安全下载以及向后兼容的 `/api/iq/*` 端点。 |
-| `core/mcp_server.py` | `PlatformMcpBridge`, `build_tools()`, `handle_line()` | 统一外层 stdio MCP JSON-RPC 2.0 网关：向 DeepSeek Harness 暴露 20 个工具（协议发现、实时源遥测与快照、采集登记、多协议作业控制、产物读取、受控沙箱 Python 与兼容 `iq_*` 别名），自动脱敏、限长并记录审计日志 `dsh/.runtime/tool-events.jsonl`。 |
+| `core/mcp_server.py` | `PlatformMcpBridge`, `build_tools()`, `handle_line()` | 统一外层 stdio MCP JSON-RPC 2.0 网关：向 DeepSeek Harness 暴露基础工具和协议包动态工具（协议发现、实时源遥测与快照、采集登记、多协议作业控制、产物读取、受控沙箱 Python 与兼容 `iq_*` 别名），自动脱敏、限长并记录审计日志 `dsh/.runtime/tool-events.jsonl`。 |
 
 ---
 
@@ -233,11 +262,11 @@ sequenceDiagram
 
 | 路径 | 详细作用 |
 |---|---|
-| `protocol.yaml` | 声明 `id: starlink_ku`、`is_default: true`，支持 `raw_iq` 与 `observed_frequency_grid`，将 `receive` / `research` / `judge` 三阶段全部指向 `adapter.py`。 |
+| `protocol.yaml` | 声明 `id: starlink_ku`、`is_default: false`，为已识别的频域网格提供默认入口，支持 `raw_iq` 与 `observed_frequency_grid`，将 `receive` / `research` / `judge` 三阶段全部指向 `adapter.py`。 |
 | `SKILL.md` | 星链物理层分析口径说明（输入层级区分、三种独立校验口径、`bit_order=msb0` 导出约定、负对照要求）。 |
 | `adapter.py` | 协议包薄适配器：解析底座传入的 `--manifest` 与 `--out`，按阶段拉起 `receiver_v1.run` / `receiver_v1.archive`、`research_v1.followup`、`receiver_v1.judge`，并将结果投影为标准 `summary.json`、`events.jsonl`、`artifacts.json`（缺采样率或格式时按契约返回退出码 `2`）。 |
 | `receiver_v1/run.py`、`front.m`、`decode.py` | 完整保留的星链时域整份 IQ 接收机：支持 480 MS/s（西电）与 250 MS/s（UT）有理重采样至 480 MS/s、PSS/SSS 捕获、两轮 CFO/SFO 估计、BCC+CRC-8 配置头解析、未知段后锚点恢复、软解映射与 C++ `ldpc_worker` 译码。 |
-| `receiver_v1/archive.py`、`archive_front.m`、`archive_rescue.py`、`check_archive_rescue.py`、`archive_refinement.py`、`archive_judge.py` | 完整保留的 UT 1009 帧 `/yDataSoft` 频域归档分片接收机、自动三遍译码补救/精修链路及归档基线核对器。 |
+| `receiver_v1/archive.py`、`archive_front.m` | UT 频域归档首遍接收。历史重试模块仍保留，当前适配器尚未串接后两遍。 |
 | `receiver_v1/judge.py`、`check_exports.py` | 西电逐字信息位独立裁判（620/620 逐比特核对）及导出完整性自检（可检出单比特校验位篡改）。 |
 | `research_v1/followup.py`、`policy.py`、`harness.py`、`harness_v1.py` | 未知 MCS 第二遍研究总协调器、码空间级知识屏蔽策略、隔离内层 DSH 会话调度器。 |
 | `research_v1/instrument_v2.py`、`measurement_v2.py`、`guard_v2.mjs`、`prompt_v2.txt`（及 V1 归档） | 7 个受限实验工具（`observe` / `probe_library` / `probe_construction` / `define_constellation` / `decode_candidate` / `python_experiment` / `freeze`）、固定种子置乱负对照、工具白名单守卫与无答案盲测提示词。 |
@@ -250,7 +279,7 @@ sequenceDiagram
 |---|---|
 | `protocol.yaml` | 声明 `id: generic_iq`（`protocol_family: agnostic`），支持 `ci16le` / `cf32le` / `ci16be` / `cf32be` / `csv-iq`。 |
 | `SKILL.md` | 指导 DSH 对话模型面对陌生私有协议 IQ 时如何先看 PSD/占用带宽/自相关周期，再用沙箱 Python 提假设验证。 |
-| `inspect_runner.py` | 不依赖任何协议先验的 NumPy 分析 CLI：有界流式读入原始 IQ，计算总样点数、时长、RMS、直流、截幅率、I/Q 方差比、256 点 Welch PSD、95% 能量占用带宽、64 段时域能量包络、Top-5 滑动自相关周期峰，输出 `psd.json`、`blind_diagnostics.json` 及 3 个标准契约文件。 |
+| `inspect_runner.py` | 先按块扫描全程 RMS 和活动段，再在有限窗口内估计 PSD、自相关与带宽。输出 `energy_windows.json`、`psd.json` 和 `blind_diagnostics.json`。 |
 
 #### （3）`protocols/_template/` —— 新协议（无人机等）接入模板
 
@@ -273,7 +302,7 @@ sequenceDiagram
 | `scripts/start_platform.sh` | 启动本平台回环 HTTP 服务（默认 `127.0.0.1:18765`，可通过 `SIGNAL_PLATFORM_PORT` 调整）。 |
 | `scripts/launch_dsh.sh` | DSH 启动器：自动渲染 Cordis 补丁指向 `18765`，支持 `tui`（终端对话）、`headless`（单轮脚本）、`web`（浏览器界面）三种模式。 |
 | `scripts/check_decoupling.py` | 架构红线检查脚本：正则扫描 `core/` 与 `sources/` 全部 `.py` 文件，存在协议泄漏时返回非零退出码。 |
-| `scripts/verify_all.py` | 一键全量验收脚本：顺序执行 ① 解耦红线检查 → ② 平台 8 项核心/双插件/实时源/沙箱/MCP 测试 → ③ 原星链 `research_v1` 10 项回归测试。 |
+| `scripts/verify_all.py`、`scripts/verify_multisignal.py` | 前者覆盖架构、接收、研究和状态回归，后者通过在线服务验证无协议提示的合成录波。 |
 | `tests/test_core_architecture.py` | 测试红线脚本、双插件注册与 `_template` 跳过、SQLite 实时字段与 `request_key` 幂等冲突、YAML 解析。 |
 | `tests/test_generic_iq_and_live_source.py` | 测试 `live_sdr_sim` 冻结快照 → `generic_iq` 检出周期 128 前导、`needs_input` 退出码 `2` 挂起与续跑、`bwrap` 沙箱运行 NumPy 读取 `/data`。 |
 | `tests/test_mcp_gateway.py` | 起真实回环 HTTP 测试服，通过 JSON-RPC 2.0 端到端走通 `initialize → tools/list → list_protocols → capture_snapshot → start_run → list_artifacts → run_sandbox_python`。 |
@@ -287,6 +316,7 @@ sequenceDiagram
 
 - **`captures`**：`id, label, path, sha256, size, input_level, format, sample_rate_hz, metadata_source, source_kind, source_id, captured_at_utc, rf_meta_json, trigger_meta_json, protocol_hint, created_at`
 - **`runs`**：`id, capture_id, protocol, mode, state, stage, request_key (UNIQUE), request_fingerprint, options_json, summary_json, error, message, created_at, updated_at`
+- **`investigation_events`** 保存各运行的递增版本、幂等键、原请求及研究事件。
 - **`run_events`**：`id, run_id, time, stage, message, extra_json`
 
 ### 4.2 回环 REST API 速查（`http://127.0.0.1:18765`）
@@ -305,16 +335,19 @@ sequenceDiagram
 | `/api/v2/runs/<id>` · `/report` | `GET` | 查询作业详情、摘要、阶段事件与产物列表 |
 | `/api/v2/runs/<id>/artifacts` · `/artifact?path=` | `GET` | 列出或安全下载公开白名单产物 |
 | `/api/v2/runs/<id>/resume` · `/cancel` | `POST` | 补充参数/预算续跑或取消运行 |
+| `/api/v2/runs/<id>/investigation` | `GET / POST` | 读取或追加基于实测证据的研究记录 |
+| `/api/v2/catalog/query` | `POST` | 探索态只读查询编码候选及来源 |
 | `/api/v2/sandbox/python` | `POST` | 在 `bwrap` 断网只读沙箱执行短 Python 脚本（可选绑定 `run_id` / `capture_id` 为 `/data`） |
 
-### 4.3 外层 DSH `signal` MCP 全部 20 个工具
+### 4.3 外层 DSH `signal` MCP 工具
 
 | 类别 | 工具名 | 核心作用 |
 |---|---|---|
 | **协议发现** | `list_protocols`、`get_protocol_skill` | 列出已安装协议积木包；按需读取某协议的分析口径与规则。 |
 | **实时信号源** | `list_sources`、`source_status`、`source_telemetry`、`capture_snapshot` | 查设备参数、读快通道降采样 PSD/突发告警、一键冻结环形缓冲切片生成 `capture_id`。 |
 | **采集与作业** | `list_captures`、`register_capture`、`start_run`、`list_runs`、`get_run`、`resume_run`、`cancel_run` | 离线登记与全生命周期作业调度（按 `protocol` 路由，支持幂等 `request_key` 与缺参续跑）。 |
-| **产物查看** | `list_artifacts`、`read_artifact` | 列举并限长读取 JSON/文本结果文件（如 `psd.json`、`blind_diagnostics.json`、`summary.json`）。 |
+| **产物查看** | `list_artifacts`、`read_artifact` | 列举并限长读取已发布的 JSON/文本结果。运行摘要通过 `get_run` 获取。 |
+| **实验记录** | `read_investigation`、`record_investigation`、`query_code_catalog` | 读取研究状态、提交证据、查询候选。 |
 | **自由探索沙箱** | `run_sandbox_python` | 在断网只读 `bwrap` 沙箱执行 NumPy 分析脚本（`SIGNAL_BLIND_MODE=1` 时自动关闭）。 |
 | **旧版兼容别名** | `iq_captures`、`iq_runs`、`iq_start`、`iq_evidence` | 完整保留原有星链 Demo 对话习惯与脚本兼容性。 |
 
@@ -330,7 +363,7 @@ cd /home/yeah/Industry_sponsored_project/Signal_Agent_Platform
 # 1. 只读软链大体积基线数据与 .venv（零磁盘复制，零修改原基线）
 bash scripts/link_baseline_data.sh
 
-# 2. 跑通全部 19 项验证门禁（红线自检 + 8 项平台测试 + 10 项星链原生测试）
+# 2. 跑通架构检查、平台与研究回归
 .venv/bin/python -B scripts/verify_all.py
 ```
 
@@ -339,19 +372,11 @@ bash scripts/link_baseline_data.sh
 ```bash
 cd /home/yeah/Industry_sponsored_project/Signal_Agent_Platform
 
-# 前台调试启动
-bash scripts/start_platform.sh
-
-# 或后台常驻启动（默认已通过此方式运行在 127.0.0.1:18765）
-nohup bash scripts/start_platform.sh > runtime/platform.log 2>&1 < /dev/null &
-
-# 检查服务健康与已自动发现的本地真实采集
-curl -fsS http://127.0.0.1:18765/api/v2/health && echo ""
+# 远端本次启动使用用户级 transient unit。新主机无该单元时用 bash scripts/start_platform.sh 前台运行。
+systemctl --user is-active signal-agent-platform.service
+journalctl --user -u signal-agent-platform.service -n 50 --no-pager
+curl -fsS http://127.0.0.1:18765/api/v2/health
 curl -fsS http://127.0.0.1:18765/api/v2/captures | python3 -m json.tool
-
-# 查看运行日志 / 停止服务
-tail -n 50 runtime/platform.log
-pkill -f "[c]ore.server.*18765"
 ```
 
 ### 5.3 四种交互使用方式

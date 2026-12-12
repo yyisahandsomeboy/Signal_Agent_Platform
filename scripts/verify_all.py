@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,4 +38,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # CLI workers inherit these paths too. Keep synthetic evidence out of live reports.
+    with tempfile.TemporaryDirectory(prefix="signal-platform-tests-") as workspace:
+        os.environ["SIGNAL_PLATFORM_RUNTIME"] = workspace
+        os.environ["SIGNAL_PLATFORM_DB"] = str(Path(workspace) / "platform.sqlite3")
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+        main()

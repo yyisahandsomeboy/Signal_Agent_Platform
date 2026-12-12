@@ -3,7 +3,7 @@
 
 Bridges the protocol-agnostic core worker (`--manifest`, `--out`, `--stage`) to
 the preserved Starlink receiver_v1, research_v1, and independent judge modules
-with zero degradation to original Starlink functionality.
+with one final ledger for MAC accounting and reference grading.
 """
 
 import argparse
@@ -22,11 +22,16 @@ for p in (str(PLATFORM_ROOT), str(PACK_DIR)):
         sys.path.insert(0, p)
 
 from core.contracts import append_event, atomic_write_json, read_json_optional, write_artifacts, write_summary
+from final_ledger import export_bundle, materialize
+from research_v1.policy import freeze_policy
 
 
 def _sub_env() -> Dict[str, str]:
     env = dict(os.environ)
     env["SIGNAL_PLATFORM_ROOT"] = str(PLATFORM_ROOT)
+    # Never inherit a different experiment's knowledge or prior-model configuration.
+    for name in ("IQ_RESEARCH_POLICY", "IQ_VERIFIED_MODELS"):
+        env.pop(name, None)
     old_pp = env.get("PYTHONPATH", "")
     extra = f"{PACK_DIR}:{PLATFORM_ROOT}"
     env["PYTHONPATH"] = f"{extra}:{old_pp}" if old_pp else extra
@@ -37,6 +42,8 @@ def _collect_artifacts(out_dir: Path) -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = []
     for rel, kind, label in (
         ("receiver/result.json", "report", "接收机完整结果 (receiver/result.json)"),
+        ("final/result.json", "report", "最终码字账本（含通过验证的回填字）"),
+        ("final/mac_summary.json", "report", "基于最终码字的 MAC 头 CRC-24 与记录统计"),
         ("receiver/frontend.json", "report", "前端同步与配置头记录"),
         ("receiver/mac_summary.json", "report", "L4->L5 解扰与 MAC 头 CRC-24 账本 (receiver/mac_summary.json)"),
         ("research/report.json", "report", "未知 MCS 研究与留出评分报告"),
@@ -44,14 +51,79 @@ def _collect_artifacts(out_dir: Path) -> List[Dict[str, Any]]:
     ):
         if (out_dir / rel).is_file():
             items.append({"id": rel.replace("/", "_"), "kind": kind, "path": rel, "label": label, "mime": "application/json"})
+    if (out_dir / "final/exports.zip").is_file():
+        items.append({
+            "id": "final_exports", "kind": "archive", "path": "final/exports.zip",
+            "label": "最终码字、信息位、解扰字节与 MAC 统计", "mime": "application/zip",
+        })
     return items
+
+
+def _publish(manifest, out_dir, report=None, lineage=None):
+    """All downstream accounting reads the same finalized word identities and exports."""
+    from receiver_v1.mac_layer import process_receiver_dir
+
+    capture = manifest["capture"]
+    options = manifest.get("options") or {}
+    result = materialize(out_dir, report)
+    if result["input"]["sha256"] != capture["sha256"]:
+        raise ValueError("receiver result does not match capture")
+    mac = process_receiver_dir(out_dir / "final")
+    export_bundle(out_dir / "final")
+    counts = result["counts"]
+    headers = mac["mac_header_layer"]
+    records = mac["mac_record_layer"]
+    groups = (report or {}).get("groups", [])
+    pending = any(g.get("status") not in ("recovered", "previous_model_verified")
+                  or g.get("review_required") for g in groups)
+    metrics = {
+        "input_level": capture.get("input_level"),
+        "sample_rate_hz": options.get("sample_rate_hz") or capture.get("sample_rate_hz"),
+        "accepted_frames": len(result["frames"]),
+        "frames": len(result["frames"]),
+        "declared_words": counts["declared"],
+        "attempted_words": counts["attempted"],
+        "decoded_words": counts["decoded"],
+        "unresolved_words": counts["unresolved"],
+        "research_restored": counts["research_restored"],
+        "mac_headers_crc24_passed": headers["mac_headers_crc24_passed"],
+        "mac_headers_candidates": headers["mac_headers_candidates"],
+        "records_complete": records["records_complete"],
+        "records_with_codeword_gaps": records["records_with_codeword_gaps"],
+        "records_declared": records["records_declared"],
+    }
+    message = (
+        f"当前账本 {counts['decoded']}/{counts['declared']} 字译码通过，"
+        f"研究回填 {counts['research_restored']} 字，"
+        f"MAC 头 CRC-24 {headers['mac_headers_crc24_passed']}/{headers['mac_headers_candidates']} 通过"
+    )
+    append_event(out_dir, "mac", message)
+    write_artifacts(out_dir, _collect_artifacts(out_dir))
+    doc = write_summary(
+        out_dir, run_id=manifest["run_id"], protocol="starlink_ku",
+        status="partial" if pending or not result["frames"] else "completed",
+        input_sha256=capture["sha256"], metrics=metrics, message=message,
+        protocol_data={
+            "receiver_counts": read_json_optional(out_dir / "receiver/result.json")["counts"],
+            "final_counts": counts,
+            "final_ledger": "final/result.json",
+            "research_groups": groups,
+            "coverage": result.get("coverage") or {},
+            "frame_ids": [frame["frame_id"] for frame in result["frames"]],
+            "mac_summary": {k: mac.get(k) for k in (
+                "ldpc_layer", "mac_header_layer", "mac_record_layer", "cross_frame_rlc_candidates"
+            )},
+        },
+    )
+    if lineage:
+        doc["lineage"] = lineage
+        atomic_write_json(out_dir / "summary.json", doc)
+    return 0
 
 
 def _stage_receive_incremental(manifest: Dict[str, Any], out_dir: Path) -> int:
     """Fast read-only checkpoint reuse from `parent_run_dir` for scoped single/multi-frame rerun."""
-    run_id = manifest["run_id"]
     capture = manifest["capture"]
-    options = manifest.get("options") or {}
     scope = manifest.get("scope") or {}
     parent_run_id = str(manifest["parent_run_id"])
     parent_rec = Path(manifest["parent_run_dir"]) / "receiver"
@@ -124,70 +196,25 @@ def _stage_receive_incremental(manifest: Dict[str, Any], out_dir: Path) -> int:
     )
 
     from receiver_v1.decode import finish
-    from receiver_v1.mac_layer import process_receiver_dir
 
-    hide_mcs = {int(x) for x in (options.get("hide_mcs") or [])}
     inputs_doc = {
         "sha256": capture["sha256"],
         "input_layer": input_level,
         "parent_run_id": parent_run_id,
         "scope": scope,
     }
-    finish(rec_dir, inputs_doc, meta_out, hide_mcs, quiet=True)
-    mac_sum = process_receiver_dir(rec_dir)
-
-    result = read_json_optional(rec_dir / "result.json", {})
-    counts = result.get("counts") or {}
-    frames = result.get("frames") or []
-    hdr_layer = mac_sum.get("mac_header_layer") or {}
-    rec_layer = mac_sum.get("mac_record_layer") or {}
-
+    finish(rec_dir, inputs_doc, meta_out, set(), quiet=True)
     lineage = {
         "parent_run_id": parent_run_id,
         "reused_artifacts": reused_artifacts,
         "recomputed_stages": ["decode", "mac"],
         "scope": scope,
     }
-    write_artifacts(out_dir, _collect_artifacts(out_dir))
-    doc = write_summary(
-        out_dir,
-        run_id=run_id,
-        protocol="starlink_ku",
-        status="completed",
-        input_sha256=capture["sha256"],
-        metrics={
-            "input_level": input_level,
-            "accepted_frames": len(frames),
-            "frames": len(frames),
-            "declared_words": counts.get("declared"),
-            "attempted_words": counts.get("attempted"),
-            "decoded_words": counts.get("decoded"),
-            "mac_headers_crc24_passed": hdr_layer.get("mac_headers_crc24_passed"),
-            "mac_headers_candidates": hdr_layer.get("mac_headers_candidates"),
-            "records_complete": rec_layer.get("records_complete"),
-            "records_with_codeword_gaps": rec_layer.get("records_with_codeword_gaps"),
-            "records_declared": rec_layer.get("records_declared"),
-        },
-        message=(
-            f"检查点增量重跑完成（复用 {parent_run_id}）：{len(frames)} 帧，"
-            f"{counts.get('decoded', 0)}/{counts.get('declared', 0)} 字译码通过，"
-            f"MAC 头 CRC-24 {hdr_layer.get('mac_headers_crc24_passed', 0)}/{hdr_layer.get('mac_headers_candidates', 0)} 通过"
-        ),
-        protocol_data={
-            "receiver_counts": counts,
-            "frame_ids": [f.get("frame_id") for f in frames],
-            "mac_summary": {
-                k: mac_sum.get(k)
-                for k in ("ldpc_layer", "mac_header_layer", "mac_record_layer", "cross_frame_rlc_candidates")
-            },
-        },
-    )
-    doc["lineage"] = lineage
-    atomic_write_json(out_dir / "summary.json", doc)
-    return 0
+    return _publish(manifest, out_dir, lineage=lineage)
 
 
 def _stage_receive(manifest: Dict[str, Any], out_dir: Path) -> int:
+    policy = freeze_policy(manifest, out_dir)
     if manifest.get("parent_run_dir") and manifest.get("scope"):
         return _stage_receive_incremental(manifest, out_dir)
     run_id = manifest["run_id"]
@@ -198,6 +225,8 @@ def _stage_receive(manifest: Dict[str, Any], out_dir: Path) -> int:
     input_level = capture.get("input_level", "raw_iq")
 
     if input_level == "observed_frequency_grid":
+        if options.get("enable_research"):
+            raise ValueError("full archive has no scoped research index; select a time-domain acquisition")
         cmd = [
             sys.executable, "-B", "-m", "receiver_v1.archive",
             "--input", str(capture["path"]),
@@ -289,7 +318,7 @@ def _stage_receive(manifest: Dict[str, Any], out_dir: Path) -> int:
         "--format", str(fmt),
         "--out", str(rec_dir),
     ]
-    hide_mcs = options.get("hide_mcs") or []
+    hide_mcs = policy["hide_mcs"]
     if hide_mcs:
         cmd += ["--hide-mcs", ",".join(str(int(m)) for m in hide_mcs)]
 
@@ -298,54 +327,7 @@ def _stage_receive(manifest: Dict[str, Any], out_dir: Path) -> int:
     if proc.returncode != 0:
         return proc.returncode
 
-    result = read_json_optional(rec_dir / "result.json", {})
-    counts = result.get("counts") or {}
-    frames = result.get("frames") or []
-    from receiver_v1.mac_layer import process_receiver_dir
-    mac_sum = process_receiver_dir(rec_dir) if (rec_dir / "result.json").is_file() else {}
-    hdr_layer = mac_sum.get("mac_header_layer") or {}
-    rec_layer = mac_sum.get("mac_record_layer") or {}
-    append_event(
-        out_dir,
-        "mac",
-        f"L4->L5 解扰与 MAC 校验完成：MAC 头 CRC-24 {hdr_layer.get('mac_headers_crc24_passed', 0)}/{hdr_layer.get('mac_headers_candidates', 0)} 通过",
-    )
-    write_artifacts(out_dir, _collect_artifacts(out_dir))
-    write_summary(
-        out_dir,
-        run_id=run_id,
-        protocol="starlink_ku",
-        status="completed",
-        input_sha256=capture["sha256"],
-        metrics={
-            "input_level": input_level,
-            "sample_rate_hz": float(fs),
-            "accepted_frames": len(frames),
-            "declared_words": counts.get("declared"),
-            "attempted_words": counts.get("attempted"),
-            "decoded_words": counts.get("decoded"),
-            "unresolved_words": counts.get("unresolved"),
-            "mac_headers_crc24_passed": hdr_layer.get("mac_headers_crc24_passed"),
-            "mac_headers_candidates": hdr_layer.get("mac_headers_candidates"),
-            "records_complete": rec_layer.get("records_complete"),
-            "records_with_codeword_gaps": rec_layer.get("records_with_codeword_gaps"),
-            "records_declared": rec_layer.get("records_declared"),
-        },
-        message=(
-            f"Starlink 时域接收完成：{len(frames)} 帧，{counts.get('decoded', 0)}/{counts.get('declared', 0)} 字译码通过，"
-            f"MAC 头 CRC-24 {hdr_layer.get('mac_headers_crc24_passed', 0)}/{hdr_layer.get('mac_headers_candidates', 0)} 通过"
-        ),
-        protocol_data={
-            "receiver_counts": counts,
-            "coverage": result.get("coverage") or {},
-            "frame_ids": [f.get("frame_id") for f in frames],
-            "mac_summary": {
-                k: mac_sum.get(k)
-                for k in ("ldpc_layer", "mac_header_layer", "mac_record_layer", "cross_frame_rlc_candidates")
-            },
-        },
-    )
-    return 0
+    return _publish(manifest, out_dir)
 
 
 def _stage_research(manifest: Dict[str, Any], out_dir: Path) -> int:
@@ -364,34 +346,22 @@ def _stage_research(manifest: Dict[str, Any], out_dir: Path) -> int:
         "--out", str(res_dir),
     ]
     append_event(out_dir, "research", "触发未知 MCS 内层隔离研究 (research_v1.followup)")
-    proc = subprocess.run(cmd, cwd=str(PLATFORM_ROOT), env=_sub_env())
+    freeze_policy(manifest, out_dir)
+    env = _sub_env()
+    env["IQ_RESEARCH_POLICY"] = str((out_dir / "private-policy.json").resolve())
+    proc = subprocess.run(cmd, cwd=str(PLATFORM_ROOT), env=env)
     if proc.returncode != 0:
         return proc.returncode
-
-    report = read_json_optional(res_dir / "report.json", {})
-    prev = read_json_optional(out_dir / "summary.json", {})
-    pdata = dict(prev.get("protocol_data") or {})
-    pdata["research_groups"] = report.get("groups") or []
-    write_artifacts(out_dir, _collect_artifacts(out_dir))
-    write_summary(
-        out_dir,
-        run_id=manifest["run_id"],
-        protocol="starlink_ku",
-        status=prev.get("status") or "completed",
-        input_sha256=manifest["capture"]["sha256"],
-        metrics=prev.get("metrics") or {},
-        message=(prev.get("message") or "") + f"；研究组数 {len(pdata['research_groups'])}",
-        protocol_data=pdata,
-    )
-    return 0
+    report = json.loads((res_dir / "report.json").read_text(encoding="utf-8"))
+    lineage = read_json_optional(out_dir / "summary.json", {}).get("lineage")
+    return _publish(manifest, out_dir, report, lineage)
 
 
 def _stage_judge(manifest: Dict[str, Any], out_dir: Path) -> int:
     ref_file = PLATFORM_ROOT / "runtime" / "judge_v1" / "word-reference.json"
-    rec_dir = out_dir / "receiver"
-    if not ref_file.is_file() or not (rec_dir / "result.json").is_file():
+    rec_dir = out_dir / "final"
+    if manifest.get("scope") or not ref_file.is_file() or not (rec_dir / "result.json").is_file():
         return 0
-    # Only score captures that match the golden reference capture SHA-256
     ref_doc = read_json_optional(ref_file, {})
     if ref_doc.get("capture_sha256") != manifest["capture"].get("sha256"):
         return 0
@@ -402,12 +372,14 @@ def _stage_judge(manifest: Dict[str, Any], out_dir: Path) -> int:
         "--work", str(rec_dir),
         "--out", str(assess_path),
     ]
+    assess_path.unlink(missing_ok=True)
     append_event(out_dir, "judge", "匹配西电独立参照基线，执行逐字独立裁判")
     proc = subprocess.run(cmd, cwd=str(PLATFORM_ROOT), env=_sub_env())
-    if proc.returncode != 0:
-        return proc.returncode
-
+    if proc.returncode not in (0, 1) or not assess_path.is_file():
+        return proc.returncode or 1
     assess = read_json_optional(assess_path, {})
+    if (proc.returncode == 0) != assess.get("passed"):
+        raise ValueError("inconsistent judge result")
     prev = read_json_optional(out_dir / "summary.json", {})
     metrics = dict(prev.get("metrics") or {})
     for k in ("bit_exact", "reference_count", "differing_bits", "new_candidates"):
@@ -415,12 +387,13 @@ def _stage_judge(manifest: Dict[str, Any], out_dir: Path) -> int:
             metrics[k] = assess[k]
     pdata = dict(prev.get("protocol_data") or {})
     pdata["assessment"] = assess
+    metrics["reference_passed"] = assess["passed"]
     write_artifacts(out_dir, _collect_artifacts(out_dir))
     write_summary(
         out_dir,
         run_id=manifest["run_id"],
         protocol="starlink_ku",
-        status="completed",
+        status=prev["status"] if assess["passed"] else "partial",
         input_sha256=manifest["capture"]["sha256"],
         metrics=metrics,
         message=(prev.get("message") or "") + f"；独立裁判 {assess.get('bit_exact')}/{assess.get('reference_count')} 逐比特一致",

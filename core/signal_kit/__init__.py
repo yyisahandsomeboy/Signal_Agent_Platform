@@ -5,6 +5,7 @@ Mounted read-only inside bwrap sandboxes at `/opt/signal_kit` (`import signal_ki
 """
 
 from . import gf2_utils, io_utils, plot_svg, spectral
+from .energy import iter_iq_blocks, scan_energy
 from .gf2_utils import crc_bitwise, gf2_rank, lfsr_sequence, syndrome_weight
 from .io_utils import read_iq, read_soft_frame
 from .plot_svg import (
@@ -21,6 +22,8 @@ __all__ = [
     "gf2_utils",
     "plot_svg",
     "read_iq",
+    "iter_iq_blocks",
+    "scan_energy",
     "read_soft_frame",
     "welch_psd",
     "stft_waterfall",

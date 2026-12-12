@@ -15,7 +15,12 @@ description: Starlink Ku 波段下行物理层 L1->L5 纵深分析协议包口�
    - 有独立发送端参照时的逐比特一致数（无发送端业务真值时，必须明确说明缺少发送端真值、仅提供导频留出 EVM、LDPC 校验通过率与 MAC 头 CRC-24 通过率，严禁编造业务 BER）。
 3. **导出契约与基线兼容**：
    - `codeword_ref` 为发送域完整译后码字，`info_ref` 为解扰前系统信息位（`bit_order=msb0`，严禁改写）；
-   - `descrambled_ref` 为逐码字解扰后按 LSB-first 还原的协议字节流；完整 MAC 账本落盘于 `receiver/mac_summary.json`。
+   - `descrambled_ref` 为逐码字解扰后按 LSB-first 还原的协议字节流；时域和增量作业的最终账本在 `final/result.json`，MAC 汇总在 `final/mac_summary.json`，位文件以最终账本所在目录为基准。公开批量下载使用 `final/exports.zip`，内有已脱离私有配置的账本、MAC 汇总及按身份关联的有效位文件。完整频域归档目前只执行首遍，读取 `receiver/result.json` 的逐帧分片和 `receiver/mac_summary.json`。
 4. **困难字自适应重译与证据等级**：
    - `starlink_ku__adaptive_word_retry` 仅可基于同帧邻字与扩展稀疏删余图重译，必须同时满足 `Hc==0`、重编码 100% 一致、原始软符号奇偶位硬判符合率 `>=0.88` 且平均带符号 LLR `>0` 及 MAC 头交叉核验；
    - 未知 MCS 盲测与码型注册标注 `verification_tier`（`tier_1_intra_frame_holdout` / `tier_2_multi_frame_same_capture` / `tier_3_cross_capture_verified`）。
+
+
+### 受控研究与复核
+
+由可信操作员在新时域作业的 options 中指定 `hide_mcs` 数组和 `groups` 映射。例如 `{"hide_mcs":[5,10],"groups":{"5":"construction","10":"migration"}}`。构造默认屏蔽共享等价码空间的整个组，迁移仅遮蔽所选档位；同一个码空间不得同时分配这两个任务。研究策略在接收前冻结。含预处理结果的检查点及频域归档不接受受控遮蔽。禁止将已有运行重新计作新的独立留出。真实归档的三遍成绩、头 CRC 和全帧验证应分别报告。

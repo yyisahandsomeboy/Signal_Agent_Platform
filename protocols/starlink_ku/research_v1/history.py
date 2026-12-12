@@ -1,7 +1,8 @@
 """Backfill operator-only historical identities without editing old outcomes or model inputs."""
-import base64,hashlib,json
+import base64,hashlib,json,os,sqlite3
+from contextlib import closing
 from pathlib import Path
-from .evidence_registry import ROOT, Registry,item,valid_hash,slot_id
+from .evidence_registry import ROOT, RUNTIME, Registry,item,valid_hash,slot_id
 
 def read(p):return json.loads(p.read_text())
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
@@ -24,8 +25,35 @@ def changed(reg,path,version,fn):
     def apply():
         fn();reg.db.execute('INSERT OR REPLACE INTO imports VALUES (?,?)',(str(path),version))
     reg.transaction(apply)
+def import_baseline_claims(reg, source):
+    """Import identity records only, preserving sealed roles and existing reservations."""
+    source = Path(source).resolve()
+    if source == reg.path.resolve():
+        return
+    with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as legacy:
+        legacy.row_factory = sqlite3.Row
+        records = list(legacy.execute("SELECT * FROM claims"))
+    def commit():
+        for row in records:
+            reg.insert(row["case_id"], row["slot"], row, row["role"], row["opened"], "historical")
+    reg.transaction(commit)
+
+
 def sync(reg):
-    ledgers=list((ROOT/'runtime/iq').glob('*/research/mcs-*/judge/ledger.json'))
+    # The standard baseline installer links the reference file from the old judge directory.
+    # An explicit database path can be set on hosts with copied reference fixtures.
+    configured = os.environ.get("STARLINK_BASELINE_EVIDENCE")
+    reference = ROOT / "runtime/judge_v1/word-reference.json"
+    if configured:
+        import_baseline_claims(reg, Path(configured))
+    elif reference.is_symlink():
+        legacy = reference.resolve().with_name("research-evidence.sqlite3")
+        if not legacy.is_file():
+            raise ValueError("linked judge has no evidence registry; cannot certify a new holdout")
+        import_baseline_claims(reg, legacy)
+    ledgers = []
+    for run_root in (ROOT / "runtime/iq", RUNTIME / "runs"):
+        ledgers.extend(run_root.glob("*/research/mcs-*/judge/ledger.json"))
     ledgers+=list((Path(__file__).resolve().parent/'evaluations').glob('*/mcs-*/judge/ledger.json'))
     ledgers+=list((Path(__file__).resolve().parent/'evaluations').glob('*/judge/ledger.json'))
     for ledger in sorted(ledgers):

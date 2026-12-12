@@ -30,7 +30,8 @@ class CoreArchitectureTests(unittest.TestCase):
         self.assertIn("starlink_ku", ids)
         self.assertIn("generic_iq", ids)
         self.assertNotIn("_template", ids)
-        self.assertEqual(reg.default_protocol_id(), "starlink_ku")
+        self.assertEqual(reg.default_protocol_id(), "generic_iq")
+        self.assertIn("energy_windows", ids)
         with self.assertRaises(ProtocolNotFound):
             reg.get("nonexistent_protocol")
 

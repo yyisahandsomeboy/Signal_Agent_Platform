@@ -13,7 +13,9 @@ description: 通用物理层信号分析平台 DSH 对话技能（P1 Harness + P
    - 调用 `list_captures` 查看已有离线采集与实时快照；新文件先调用 `register_capture`。
 2. **陌生 IQ 预检与实时源快照**：
    - 实时源先用 `list_sources` / `source_status` / `source_telemetry` 观察遥测，按需 `capture_snapshot` 冻结快照。
-   - 陌生原始 IQ 可先运行 `generic_iq` 初探，或在探索态下调用协议指纹探针（如 `starlink_ku__starlink_signature_probe`）获取轻量四特征路由建议（正式立帧仍以配置头 CRC-8 为准）。
+   - 未知时域录波可省略 protocol，服务端按数据层选择默认初探包。若有协议提示，先用 list_protocols 检查兼容性。比较总样点、全程粗扫与局部精查的实际覆盖，候选活动区间用左闭右开原始样点表示。协议指纹仅作候选建议。
+   - 用 read_investigation 读取已完成的探索作业。record_investigation 的 propose / question 建立可证伪假设或问题，experiment / support / refute / resolve 需引用公开 metric 或 artifact_id；target_id 指向原陈述，跨实验时指定相同输入的 evidence_run_id。每次带 expected_revision 和不同的 request_key，发生冲突先重读。把模型判断、实测读数和独立验收分别报告。
+   - 探索态下可用 query_code_catalog 查询候选及来源。候选记录本身不能证明码型。盲测会话禁止读取答案库、其他运行及探索笔记。
 3. **启动分析、检查点局部重跑与同口径对比**：
    - 全量分析调用 `start_run(capture_id=..., protocol=..., request_key=...)`；
    - 针对单帧或局部范围迭代实验，传 `parent_run_id` 与 `scope`（如 `{"unit": "frame_ids", "ids": ["T02"], "reuse_stage": "frontend_sync"}`）复用父运行检查点实现秒级增量重跑；

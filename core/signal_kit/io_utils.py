@@ -47,12 +47,12 @@ def read_iq(
     if fmt_l in ("csv-iq", "csv"):
         vals = []
         seen = 0
-        with p.open("r", encoding="utf-8", errors="replace") as fh:
+        with p.open("r", encoding="utf-8-sig", errors="replace") as fh:
             for line in fh:
                 s = line.strip()
                 if not s:
                     continue
-                parts = s.replace(";", ",").split(",") if "," in s else s.split()
+                parts = s.replace(";", ",").split(",") if "," in s or ";" in s else s.split()
                 if len(parts) < 2:
                     continue
                 try:

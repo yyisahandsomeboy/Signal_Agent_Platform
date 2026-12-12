@@ -1,6 +1,7 @@
 """Offline disk capture source with SigMF metadata auto-detection and directory allowlist."""
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -18,13 +19,13 @@ ALLOWED_INPUT_ROOTS = (
 
 def _infer_format_and_level(path: Path) -> tuple[str, Optional[str]]:
     suffix = path.suffix.lower()
-    if suffix == ".mat":
-        return "observed_frequency_grid", "mat-grid"
+    if suffix in (".mat", ".h5", ".hdf5"):
+        return "container", None
     if suffix == ".csv":
         return "raw_iq", "csv-iq"
     if suffix in (".ci16", ".cs16"):
         return "raw_iq", "ci16le"
-    if suffix in (".cf32", ".fc32", ".sigmf-data"):
+    if suffix in (".cf32", ".fc32"):
         return "raw_iq", "cf32le"
     return "raw_iq", None
 
@@ -45,8 +46,29 @@ def _read_sigmf_meta(path: Path) -> Dict[str, Any]:
             "datetime": cap0.get("core:datetime"),
             "description": glob.get("core:description"),
         }
-    except Exception:
-        return {}
+    except (OSError, ValueError, IndexError, TypeError, AttributeError) as exc:
+        raise ValueError(f"Invalid SigMF metadata for {path.name}") from exc
+
+
+def normalize_format(value):
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError("Expected a format name")
+    value = value.lower().strip()
+    aliases = {f"{kind}_{end}": kind + end for kind in ("ci16", "cf32") for end in ("le", "be")}
+    return aliases.get(value, value)
+
+
+def positive_rate(value):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError("Expected a positive sample rate in Hz")
+    rate = float(value)
+    if not math.isfinite(rate) or rate <= 0:
+        raise ValueError("Expected a positive sample rate in Hz")
+    return rate
 
 
 class OfflineFileSource(SignalSource):
@@ -66,7 +88,7 @@ class OfflineFileSource(SignalSource):
         resolved = candidate.resolve()
         if not resolved.is_file():
             raise FileNotFoundError(f"采集文件不存在: {raw_path}")
-        if not any(str(resolved).startswith(str(root)) for root in self.allowed_roots):
+        if not any(resolved.is_relative_to(root) for root in self.allowed_roots):
             raise PermissionError(f"采集路径超出允许目录白名单: {raw_path}")
         return resolved
 
@@ -88,8 +110,18 @@ class OfflineFileSource(SignalSource):
         sigmf = _read_sigmf_meta(resolved)
 
         final_level = input_level or inferred_level
-        final_fmt = fmt or inferred_fmt
-        final_fs = sample_rate_hz if sample_rate_hz is not None else sigmf.get("sample_rate_hz")
+        if final_level == "container":
+            raise ValueError("Container requires an explicit input_level and layout metadata")
+        declared = normalize_format(sigmf.get("datatype"))
+        requested = normalize_format(fmt)
+        if requested and declared and requested != declared:
+            raise ValueError("format conflicts with SigMF core:datatype")
+        final_fmt = requested or declared or inferred_fmt
+        fs = positive_rate(sample_rate_hz)
+        declared_fs = positive_rate(sigmf.get("sample_rate_hz"))
+        if fs and declared_fs and fs != declared_fs:
+            raise ValueError("sample_rate_hz conflicts with SigMF core:sample_rate")
+        final_fs = fs or declared_fs
         meta_src = "sigmf" if sigmf else ("operator" if (sample_rate_hz or fmt) else "inferred")
 
         merged_rf = dict(rf_meta or {})
@@ -101,7 +133,7 @@ class OfflineFileSource(SignalSource):
             label=label or sigmf.get("description") or resolved.name,
             input_level=final_level,
             fmt=final_fmt,
-            sample_rate_hz=float(final_fs) if final_fs is not None else None,
+            sample_rate_hz=final_fs,
             metadata_source=meta_src,
             source_kind="offline_file",
             source_id=self.source_id,

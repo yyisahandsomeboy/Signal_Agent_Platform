@@ -8,6 +8,7 @@ and generic `protocol` routing on runs.
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 from pathlib import Path
 import sqlite3
 import threading
@@ -86,6 +87,10 @@ class IdempotencyConflict(ValueError):
     """Raised when a reused request_key has conflicting run parameters."""
 
 
+class RunStateConflict(ValueError):
+    """Another request already claimed, cancelled or transitioned this run."""
+
+
 class PlatformStore:
     def __init__(self, db_path: Path = DB_PATH):
         self.db_path = Path(db_path)
@@ -94,12 +99,25 @@ class PlatformStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
-            # Recover any orphaned running jobs after process restart
+
+    def recover_pending(self) -> List[str]:
+        """Called once by the service owner. RPC readers must never interrupt active work."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            now = utc_now()
+            msg = "Interrupted by service restart; resume when ready"
             conn.execute(
-                "UPDATE runs SET state='paused', stage='interrupted', "
-                "message='服务重启前运行中断，可恢复续跑', updated_at=? WHERE state='running'",
-                (utc_now(),),
+                "INSERT INTO run_events (run_id, time, stage, message) "
+                "SELECT id, ?, 'interrupted', ? FROM runs WHERE state='running'",
+                (now, msg),
             )
+            conn.execute(
+                "UPDATE runs SET state='paused', stage='interrupted', message=?, updated_at=? "
+                "WHERE state='running'", (msg, now),
+            )
+            return [r["id"] for r in conn.execute(
+                "SELECT id FROM runs WHERE state='queued' ORDER BY rowid"
+            )]
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -179,47 +197,67 @@ class PlatformStore:
             raise FileNotFoundError(f"Capture file does not exist: {resolved}")
         digest = sha256_file(resolved)
         size = resolved.stat().st_size
+        if sample_rate_hz is not None:
+            sample_rate_hz = float(sample_rate_hz)
+            if not math.isfinite(sample_rate_hz) or sample_rate_hz <= 0:
+                raise ValueError("sample_rate_hz must be positive and finite")
+
+        # Keep legacy content IDs for the first interpretation. Different acquisition
+        # contexts for the same bytes receive stable, independently addressable IDs.
+        identity = dict(
+            sha256=digest, path=str(resolved), sample_rate_hz=sample_rate_hz, format=fmt,
+            input_level=input_level, rf_meta=rf_meta or {}, trigger_meta=trigger_meta or {},
+            source_id=source_id, source_kind=source_kind, protocol_hint=protocol_hint,
+            metadata_source=metadata_source,
+        )
+        if captured_at_utc is not None:
+            identity["captured_at_utc"] = captured_at_utc
         cid = capture_id or f"cap-{digest[:16]}"
         now = utc_now()
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT * FROM captures WHERE id=?", (cid,)).fetchone()
             if existing:
-                # Preserve original capture unless explicit missing metadata is filled in
-                new_fs = sample_rate_hz if sample_rate_hz is not None else existing["sample_rate_hz"]
-                new_fmt = fmt if fmt is not None else existing["format"]
-                new_label = label or existing["label"]
-                conn.execute(
-                    "UPDATE captures SET label=?, format=?, sample_rate_hz=?, protocol_hint=COALESCE(?, protocol_hint) WHERE id=?",
-                    (new_label, new_fmt, new_fs, protocol_hint, cid),
-                )
-            else:
-                conn.execute(
-                    """
-                    INSERT INTO captures (
-                        id, label, path, sha256, size, input_level, format, sample_rate_hz,
-                        metadata_source, source_kind, source_id, captured_at_utc,
-                        rf_meta_json, trigger_meta_json, protocol_hint, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        cid,
-                        label or resolved.name,
-                        str(resolved),
-                        digest,
-                        size,
-                        input_level,
-                        fmt,
-                        sample_rate_hz,
-                        metadata_source,
-                        source_kind,
-                        source_id,
-                        captured_at_utc or now,
-                        json.dumps(rf_meta or {}, ensure_ascii=False),
-                        json.dumps(trigger_meta or {}, ensure_ascii=False),
-                        protocol_hint,
-                        now,
-                    ),
-                )
+                original = self._row_to_capture(existing)
+                if all(original[k] == v for k, v in identity.items()):
+                    return original
+                if capture_id is not None:
+                    raise ValueError(f"Capture ID already bound to different metadata: {cid}")
+                encoded = json.dumps(identity, sort_keys=True, allow_nan=False).encode()
+                cid += "-" + hashlib.sha256(encoded).hexdigest()[:16]
+                version = conn.execute("SELECT * FROM captures WHERE id=?", (cid,)).fetchone()
+                if version:
+                    existing_version = self._row_to_capture(version)
+                    if any(existing_version[k] != v for k, v in identity.items()):
+                        raise ValueError("Capture identity collision")
+                    return existing_version
+            conn.execute(
+                """
+                INSERT INTO captures (
+                    id, label, path, sha256, size, input_level, format, sample_rate_hz,
+                    metadata_source, source_kind, source_id, captured_at_utc,
+                    rf_meta_json, trigger_meta_json, protocol_hint, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    label or resolved.name,
+                    str(resolved),
+                    digest,
+                    size,
+                    input_level,
+                    fmt,
+                    sample_rate_hz,
+                    metadata_source,
+                    source_kind,
+                    source_id,
+                    captured_at_utc or now,
+                    json.dumps(rf_meta or {}, ensure_ascii=False),
+                    json.dumps(trigger_meta or {}, ensure_ascii=False),
+                    protocol_hint,
+                    now,
+                ),
+            )
             row = conn.execute("SELECT * FROM captures WHERE id=?", (cid,)).fetchone()
             return self._row_to_capture(row)
 
@@ -279,7 +317,8 @@ class PlatformStore:
         fp = hashlib.sha256(json.dumps(fingerprint_obj, sort_keys=True).encode("utf-8")).hexdigest()
 
         with self.connect() as conn:
-            if request_key:
+            conn.execute("BEGIN IMMEDIATE")
+            if request_key is not None:
                 prev = conn.execute("SELECT * FROM runs WHERE request_key=?", (request_key,)).fetchone()
                 if prev:
                     if prev["request_fingerprint"] != fp:
@@ -336,16 +375,20 @@ class PlatformStore:
         summary: Optional[Dict[str, Any]] = None,
         options: Optional[Dict[str, Any]] = None,
         record_event: bool = True,
+        expected_states: Optional[tuple[str, ...]] = None,
     ) -> Dict[str, Any]:
         now = utc_now()
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
             if not cur:
                 raise KeyError(f"Unknown run_id: {run_id}")
+            if expected_states is not None and cur["state"] not in expected_states:
+                raise RunStateConflict(f"Unexpected run state {cur['state']} for {run_id}")
             new_state = state or cur["state"]
             new_stage = stage or cur["stage"]
             new_msg = message if message is not None else cur["message"]
-            new_err = error if error is not None else cur["error"]
+            new_err = error if state or error is not None else cur["error"]
             new_sum = json.dumps(summary, ensure_ascii=False) if summary is not None else cur["summary_json"]
             new_opts = json.dumps(options, ensure_ascii=False) if options is not None else cur["options_json"]
             conn.execute(
